@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2022 Snowplow Analytics Ltd. All rights reserved.
+ * Copyright (c) 2020-2023 Snowplow Analytics Ltd. All rights reserved.
  *
  * This program is licensed to you under the Apache License Version 2.0,
  * and you may not use this file except in compliance with the Apache License Version 2.0.
@@ -21,6 +21,9 @@ import cats.data.{NonEmptyList, Validated}
 import cats.implicits._
 
 import cats.effect.IO
+import cats.effect.unsafe.implicits.global
+
+import cats.effect.testing.specs2.CatsEffect
 
 import fs2.Stream
 
@@ -28,6 +31,10 @@ import _root_.io.circe.literal._
 
 import org.apache.http.NameValuePair
 import org.apache.http.message.BasicNameValuePair
+
+import org.specs2.ScalaCheck
+import org.specs2.mutable.Specification
+import org.specs2.scalacheck.Parameters
 
 import com.snowplowanalytics.iglu.core.{SchemaKey, SchemaVer}
 
@@ -38,19 +45,11 @@ import com.snowplowanalytics.snowplow.enrich.common.enrichments.MiscEnrichments
 import com.snowplowanalytics.snowplow.enrich.common.loaders.CollectorPayload
 import com.snowplowanalytics.snowplow.enrich.common.outputs.EnrichedEvent
 import com.snowplowanalytics.snowplow.enrich.common.utils.ConversionUtils
-import com.snowplowanalytics.snowplow.enrich.common.fs2.config.io.FeatureFlags
-
+import com.snowplowanalytics.snowplow.enrich.common.fs2.config.io.{CustomOutputFormat, FeatureFlags}
 import com.snowplowanalytics.snowplow.enrich.common.fs2.EnrichSpec.{Expected, minimalEvent, normalizeResult}
-import com.snowplowanalytics.snowplow.enrich.common.fs2.SpecHelpers.createIgluClient
 import com.snowplowanalytics.snowplow.enrich.common.fs2.test._
 
-import org.specs2.ScalaCheck
-import org.specs2.mutable.Specification
-
-import cats.effect.testing.specs2.CatsIO
-import org.specs2.scalacheck.Parameters
-
-class EnrichSpec extends Specification with CatsIO with ScalaCheck {
+class EnrichSpec extends Specification with CatsEffect with ScalaCheck {
 
   sequential
 
@@ -68,8 +67,8 @@ class EnrichSpec extends Specification with CatsIO with ScalaCheck {
           event_version = Some("1-0-0"),
           derived_tstamp = Some(Instant.ofEpochMilli(0L))
         )
-      implicit val c = TestEnvironment.http4sClient
-      createIgluClient(List(TestEnvironment.embeddedRegistry)).flatMap { igluClient =>
+      SpecHelpers.createIgluClient(List(TestEnvironment.embeddedRegistry)).flatMap { igluClient =>
+        implicit val rl = SpecHelpers.registryLookup
         Enrich
           .enrichWith(
             TestEnvironment.enrichmentReg.pure[IO],
@@ -93,28 +92,31 @@ class EnrichSpec extends Specification with CatsIO with ScalaCheck {
 
     "enrich a randomly generated page view event" in {
       implicit val cpGen = PayloadGen.getPageViewArbitrary
-      implicit val c = TestEnvironment.http4sClient
       prop { (collectorPayload: CollectorPayload) =>
         val payload = collectorPayload.toRaw
-        createIgluClient(List(TestEnvironment.embeddedRegistry)).flatMap { igluClient =>
-          Enrich
-            .enrichWith(
-              TestEnvironment.enrichmentReg.pure[IO],
-              TestEnvironment.adapterRegistry,
-              igluClient,
-              None,
-              EnrichSpec.processor,
-              EnrichSpec.featureFlags,
-              IO.unit
-            )(
-              payload
-            )
-            .map(normalizeResult)
-            .map {
-              case List(Validated.Valid(e)) => e.event must beSome("page_view")
-              case other => ko(s"Expected one valid event, got $other")
-            }
-        }
+        SpecHelpers
+          .createIgluClient(List(TestEnvironment.embeddedRegistry))
+          .flatMap { igluClient =>
+            implicit val rl = SpecHelpers.registryLookup
+            Enrich
+              .enrichWith(
+                TestEnvironment.enrichmentReg.pure[IO],
+                TestEnvironment.adapterRegistry,
+                igluClient,
+                None,
+                EnrichSpec.processor,
+                EnrichSpec.featureFlags,
+                IO.unit
+              )(
+                payload
+              )
+              .map(normalizeResult)
+              .map {
+                case List(Validated.Valid(e)) => e.event must beSome("page_view")
+                case other => ko(s"Expected one valid event, got $other")
+              }
+          }
+          .unsafeRunSync()
       }.setParameters(Parameters(maxSize = 20, minTestsOk = 25))
     }
 
@@ -131,8 +133,8 @@ class EnrichSpec extends Specification with CatsIO with ScalaCheck {
           event_version = Some("1-0-0"),
           derived_tstamp = Some(Instant.ofEpochMilli(0L))
         )
-      implicit val c = TestEnvironment.http4sClient
-      createIgluClient(List(TestEnvironment.embeddedRegistry)).flatMap { igluClient =>
+      SpecHelpers.createIgluClient(List(TestEnvironment.embeddedRegistry)).flatMap { igluClient =>
+        implicit val rl = SpecHelpers.registryLookup
         Enrich
           .enrichWith(
             TestEnvironment.enrichmentReg.pure[IO],
@@ -154,8 +156,8 @@ class EnrichSpec extends Specification with CatsIO with ScalaCheck {
     }
 
     "return bad row when base64 decoding isn't enabled and base64 encoded event arrived" in {
-      implicit val c = TestEnvironment.http4sClient
-      createIgluClient(List(TestEnvironment.embeddedRegistry)).flatMap { igluClient =>
+      SpecHelpers.createIgluClient(List(TestEnvironment.embeddedRegistry)).flatMap { igluClient =>
+        implicit val rl = SpecHelpers.registryLookup
         Enrich
           .enrichWith(
             TestEnvironment.enrichmentReg.pure[IO],
@@ -180,7 +182,6 @@ class EnrichSpec extends Specification with CatsIO with ScalaCheck {
   "enrich" should {
     "update metrics with raw, good and bad counters" in {
       val input = Stream.emits(List(Array.empty[Byte], EnrichSpec.payload))
-      implicit val c = TestEnvironment.http4sClient
       TestEnvironment.make(input).use { test =>
         val enrichStream = Enrich.run[IO, Array[Byte]](test.env)
         for {
@@ -200,7 +201,7 @@ class EnrichSpec extends Specification with CatsIO with ScalaCheck {
 
     "enrich event using refreshing MaxMind DB" in {
       // 4 enrichments can update assets: MaxMind, IAB, referer-parser, ua-parser
-      val input = Stream(EnrichSpec.payload) ++ Stream.sleep_(2.seconds) ++ Stream(EnrichSpec.payload)
+      val input = Stream(EnrichSpec.payload) ++ Stream.sleep_[IO](2.seconds) ++ Stream(EnrichSpec.payload)
       val ipLookupsConf = IpLookupsEnrichment
         .parse(
           json"""{
@@ -240,11 +241,10 @@ class EnrichSpec extends Specification with CatsIO with ScalaCheck {
       (HttpServer.resource *> TestEnvironment.make(input, List(ipLookupsConf))).use { test =>
         test
           .run(_.copy(assetsUpdatePeriod = Some(1800.millis)))
-          .map {
-            case (bad, pii, good) =>
-              (bad must be empty)
-              (pii must be empty)
-              (good must contain(exactly(one, two)))
+          .map { case (bad, pii, good) =>
+            (bad must be empty)
+            (pii must be empty)
+            (good must contain(exactly(one, two)))
           }
       }
     }
@@ -264,11 +264,10 @@ class EnrichSpec extends Specification with CatsIO with ScalaCheck {
           pii <- test.pii
           bad <- test.bad
         } yield {
-          good should beLike {
-            case Vector(AttributedData(bytes, pk, attrs)) =>
-              bytes must not be empty
-              pk must beEqualTo("test_good_partition_key")
-              attrs must contain(exactly("app_id" -> "test_app"))
+          good should beLike { case Vector(AttributedData(bytes, pk, attrs)) =>
+            bytes must not be empty
+            pk must beEqualTo("test_good_partition_key")
+            attrs must contain(exactly("app_id" -> "test_app"))
           }
 
           (pii should be empty)
@@ -294,18 +293,16 @@ class EnrichSpec extends Specification with CatsIO with ScalaCheck {
           bad <- test.bad
         } yield {
 
-          good should beLike {
-            case Vector(AttributedData(bytes, pk, attrs)) =>
-              bytes must not be empty
-              pk must beEqualTo("test_good_partition_key")
-              attrs must contain(exactly("app_id" -> "test_app"))
+          good should beLike { case Vector(AttributedData(bytes, pk, attrs)) =>
+            bytes must not be empty
+            pk must beEqualTo("test_good_partition_key")
+            attrs must contain(exactly("app_id" -> "test_app"))
           }
 
-          pii should beLike {
-            case Vector(AttributedData(bytes, pk, attrs)) =>
-              bytes must not be empty
-              pk must beEqualTo("test_pii_partition_key")
-              attrs must contain(exactly("platform" -> "srv"))
+          pii should beLike { case Vector(AttributedData(bytes, pk, attrs)) =>
+            bytes must not be empty
+            pk must beEqualTo("test_pii_partition_key")
+            attrs must contain(exactly("platform" -> "srv"))
           }
 
           (bad should be empty)
@@ -346,18 +343,21 @@ class EnrichSpec extends Specification with CatsIO with ScalaCheck {
         )
         val badRow = BadRow.AdapterFailures(EnrichSpec.processor, failure, collectorPayload.toBadRowPayload)
 
-        TestEnvironment.make(Stream.empty).use { test =>
-          for {
-            _ <- sinkBad(test.env, badRow)
-            good <- test.good
-            pii <- test.pii
-            bad <- test.bad
-          } yield {
-            (bad.size must_== 1)
-            (good should be empty)
-            (pii should be empty)
+        TestEnvironment
+          .make(Stream.empty)
+          .use { test =>
+            for {
+              _ <- sinkBad(test.env, badRow)
+              good <- test.good
+              pii <- test.pii
+              bad <- test.bad
+            } yield {
+              (bad.size must_== 1)
+              (good should be empty)
+              (pii should be empty)
+            }
           }
-        }
+          .unsafeRunSync()
       }
     }
 
@@ -378,6 +378,188 @@ class EnrichSpec extends Specification with CatsIO with ScalaCheck {
       }
     }
 
+    "serialize a good event to the good output (json format)" in {
+      val format = CustomOutputFormat.FlattenedJson
+      simpleCustomFormatTest(format)
+    }
+
+    "serialize a good event to the good output (bigquery json format)" in {
+      val format = CustomOutputFormat.BigQueryJson
+      simpleCustomFormatTest(format)
+    }
+
+    "serialize a good event to the good output (skinny json format)" in {
+      val format = CustomOutputFormat.SkinnyJson
+      simpleCustomFormatTest(format)
+    }
+
+    "serialize a good event to the good output (eventbridge format)" in {
+      val format = CustomOutputFormat.EventbridgeJson(payload = false, collector = false)
+      simpleCustomFormatTest(format)
+    }
+
+    "serialize a good event to the good output (eventbridge format with payload)" in {
+      val ee = new EnrichedEvent {
+        collector_tstamp = "2011-12-03T10:15:30"
+        event_id = "236392af-ffec-4def-a0de-86929e9615be"
+        v_collector = "test"
+        v_etl = "test"
+      }
+
+      TestEnvironment.make(Stream.empty).use { test =>
+        val env = test.env.copy(
+          customOutputFormat = Some(CustomOutputFormat.EventbridgeJson(payload = true, collector = false))
+        )
+        for {
+          _ <- sinkGood(env, ee)
+          good <- test.good
+          pii <- test.pii
+          bad <- test.bad
+        } yield {
+          (good.size must_== 1)
+          (bad should be empty)
+          (pii should be empty)
+
+          val jsonE = _root_.io.circe.parser.parse(new String(good.head.data))
+          (jsonE.isRight should beTrue)
+
+          val payloadE = jsonE.right.get.hcursor.get[String]("payload")
+          (payloadE.isRight should beTrue)
+
+          // payload is the original TSV encoded in base64
+          val tsv = ConversionUtils.tabSeparatedEnrichedEvent(ee)
+          val data = java.util.Base64.getDecoder.decode(payloadE.right.get)
+          (new String(data) must_== tsv)
+        }
+      }
+    }
+
+    "serialize a good event to the good output (eventbridge format with collector null)" in {
+      val ee = new EnrichedEvent {
+        collector_tstamp = "2011-12-03T10:15:30"
+        event_id = "236392af-ffec-4def-a0de-86929e9615be"
+        v_collector = "test"
+        v_etl = "test"
+      }
+
+      TestEnvironment.make(Stream.empty).use { test =>
+        val env = test.env.copy(
+          customOutputFormat = Some(CustomOutputFormat.EventbridgeJson(payload = false, collector = true))
+        )
+        for {
+          _ <- sinkGood(env, ee)
+          good <- test.good
+          pii <- test.pii
+          bad <- test.bad
+        } yield {
+          (good.size must_== 1)
+          (bad should be empty)
+          (pii should be empty)
+
+          val jsonE = _root_.io.circe.parser.parse(new String(good.head.data))
+          (jsonE.isRight should beTrue)
+
+          val collectorE = jsonE.right.get.hcursor.get[Option[String]]("collector")
+          (collectorE.isRight should beTrue)
+          (collectorE.right.get should beNone)
+        }
+      }
+    }
+
+    "serialize a good event to the good output (eventbridge format with collector not null)" in {
+      val httpHeaderSchema =
+        SchemaKey(
+          "org.ietf",
+          "http_header",
+          "jsonschema",
+          SchemaVer.Full(1, 0, 0)
+        )
+
+      def buildInputContexts(sdjs: List[String]) = {
+        val inputContextsSchema =
+          SchemaKey(
+            "com.snowplowanalytics.snowplow",
+            "contexts",
+            "jsonschema",
+            SchemaVer.Full(1, 0, 0)
+          )
+        s"""{"schema": "${inputContextsSchema.toSchemaUri}", "data": [${sdjs.mkString(",")}]}"""
+      }
+
+      val ee = new EnrichedEvent {
+        collector_tstamp = "2011-12-03T10:15:30"
+        event_id = "236392af-ffec-4def-a0de-86929e9615be"
+        v_collector = "test"
+        v_etl = "test"
+        contexts = buildInputContexts(List(s"""{
+            "schema": "${httpHeaderSchema.toSchemaUri}",
+            "data": {
+              "name": "Host",
+              "value": "test"
+            }
+          }"""))
+      }
+
+      TestEnvironment.make(Stream.empty).use { test =>
+        val env = test.env.copy(
+          customOutputFormat = Some(CustomOutputFormat.EventbridgeJson(payload = false, collector = true))
+        )
+        for {
+          _ <- sinkGood(env, ee)
+          good <- test.good
+          pii <- test.pii
+          bad <- test.bad
+        } yield {
+          (good.size must_== 1)
+          (bad should be empty)
+          (pii should be empty)
+
+          val jsonE = _root_.io.circe.parser.parse(new String(good.head.data))
+          (jsonE.isRight should beTrue)
+
+          val collectorE = jsonE.right.get.hcursor.get[String]("collector")
+          (collectorE.isRight should beTrue)
+          (collectorE.right.get must_== "test")
+        }
+      }
+    }
+
+    "serialize a good event to the good output (eventbridge format with payload and collector)" in {
+      val ee = new EnrichedEvent {
+        collector_tstamp = "2011-12-03T10:15:30"
+        event_id = "236392af-ffec-4def-a0de-86929e9615be"
+        v_collector = "test"
+        v_etl = "test"
+      }
+
+      TestEnvironment.make(Stream.empty).use { test =>
+        val env = test.env.copy(
+          customOutputFormat = Some(CustomOutputFormat.EventbridgeJson(payload = true, collector = true))
+        )
+        for {
+          _ <- sinkGood(env, ee)
+          good <- test.good
+          pii <- test.pii
+          bad <- test.bad
+        } yield {
+          (good.size must_== 1)
+          (bad should be empty)
+          (pii should be empty)
+
+          val jsonE = _root_.io.circe.parser.parse(new String(good.head.data))
+          (jsonE.isRight should beTrue)
+
+          val collectorE = jsonE.right.get.hcursor.get[Option[String]]("collector")
+          (collectorE.isRight should beTrue)
+          (collectorE.right.get should beNone)
+
+          val payloadE = jsonE.right.get.hcursor.get[String]("payload")
+          (payloadE.isRight should beTrue)
+          (payloadE.right.get.isEmpty must beFalse)
+        }
+      }
+    }
+
     "serialize an over-sized good event to the bad output" in {
       val ee = new EnrichedEvent()
       ee.app_id = "x" * 10000000
@@ -389,13 +571,168 @@ class EnrichSpec extends Specification with CatsIO with ScalaCheck {
           pii <- test.pii
           bad <- test.bad
         } yield {
-          bad should beLike {
-            case Vector(bytes) =>
-              bytes must not be empty
-              bytes must have size (be_<=(6900000))
+          bad should beLike { case Vector(bytes) =>
+            bytes must not be empty
+            bytes must have size (be_<=(6900000))
           }
           (good should be empty)
           (pii should be empty)
+        }
+      }
+    }
+
+    "serialize an invalid-json event to the bad output (json format)" in {
+      // This can't be parsed as a valid Event because attributes are missing
+      val ee = new EnrichedEvent
+
+      TestEnvironment.make(Stream.empty).use { test =>
+        val env = test.env.copy(
+          customOutputFormat = Some(CustomOutputFormat.FlattenedJson)
+        )
+
+        for {
+          _ <- sinkGood(env, ee)
+          good <- test.good
+          pii <- test.pii
+          bad <- test.bad
+        } yield {
+          bad should beLike { case Vector(bytes) =>
+            bytes must not be empty
+            bytes must have size (be_<=(2597))
+          }
+          (good should be empty)
+          (pii should be empty)
+
+          val jsonE = _root_.io.circe.parser.parse(new String(bad.head))
+          (jsonE.isRight should beTrue)
+
+          val payloadE = jsonE.right.get.hcursor.downField("data").get[String]("payload")
+          (payloadE.isRight should beTrue)
+
+          // payload is the original TSV encoded in base64
+          val tsv = ConversionUtils.tabSeparatedEnrichedEvent(ee)
+          val data = java.util.Base64.getDecoder.decode(payloadE.right.get)
+          (new String(data) must_== tsv)
+        }
+      }
+    }
+
+    "serialize an over-sized good event to the bad output (json format)" in {
+      val ee = new EnrichedEvent {
+        collector_tstamp = "2011-12-03T10:15:30"
+        event_id = "236392af-ffec-4def-a0de-86929e9615be"
+        v_collector = "test"
+        v_etl = "test"
+      }
+
+      TestEnvironment.make(Stream.empty).use { test =>
+        val env = test.env.copy(
+          customOutputFormat = Some(CustomOutputFormat.FlattenedJson),
+          // the event requires 2598 bytes when encoded as json
+          streamsSettings = test.env.streamsSettings.copy(maxRecordSize = 2597)
+        )
+
+        for {
+          _ <- sinkGood(env, ee)
+          good <- test.good
+          pii <- test.pii
+          bad <- test.bad
+        } yield {
+          bad should beLike { case Vector(bytes) =>
+            bytes must not be empty
+            bytes must have size (be_<=(2597))
+          }
+          (good should be empty)
+          (pii should be empty)
+
+          val jsonE = _root_.io.circe.parser.parse(new String(bad.head))
+          (jsonE.isRight should beTrue)
+
+          val payloadE = jsonE.right.get.hcursor.downField("data").get[String]("payload")
+          (payloadE.isRight should beTrue)
+
+          // payload is the original TSV encoded in base64
+          val tsv = ConversionUtils.tabSeparatedEnrichedEvent(ee)
+          val data = java.util.Base64.getDecoder.decode(payloadE.right.get)
+          (new String(data) must_== tsv)
+        }
+      }
+    }
+
+    "serialize an invalid-json event to the bad output (eventbridge format)" in {
+      // This can't be parsed as a valid Event because attributes are missing
+      val ee = new EnrichedEvent
+
+      TestEnvironment.make(Stream.empty).use { test =>
+        val env = test.env.copy(
+          customOutputFormat = Some(CustomOutputFormat.EventbridgeJson(false, false))
+        )
+
+        for {
+          _ <- sinkGood(env, ee)
+          good <- test.good
+          pii <- test.pii
+          bad <- test.bad
+        } yield {
+          bad should beLike { case Vector(bytes) =>
+            bytes must not be empty
+            bytes must have size (be_<=(6900000))
+          }
+          (good should be empty)
+          (pii should be empty)
+
+          val jsonE = _root_.io.circe.parser.parse(new String(bad.head))
+          (jsonE.isRight should beTrue)
+
+          val payloadE = jsonE.right.get.hcursor.downField("data").get[String]("payload")
+          (payloadE.isRight should beTrue)
+
+          // payload is the original TSV encoded in base64
+          val tsv = ConversionUtils.tabSeparatedEnrichedEvent(ee)
+          val data = java.util.Base64.getDecoder.decode(payloadE.right.get)
+          (new String(data) must_== tsv)
+        }
+      }
+    }
+
+    "serialize an over-sized good event to the bad output (eventbridge format)" in {
+      val ee = new EnrichedEvent {
+        collector_tstamp = "2011-12-03T10:15:30"
+        event_id = "236392af-ffec-4def-a0de-86929e9615be"
+        v_collector = "test"
+        v_etl = "test"
+      }
+
+      TestEnvironment.make(Stream.empty).use { test =>
+        val env = test.env.copy(
+          customOutputFormat = Some(CustomOutputFormat.EventbridgeJson(false, false)),
+          // the event requires 2598 bytes when encoded as json
+          streamsSettings = test.env.streamsSettings.copy(maxRecordSize = 2597)
+        )
+
+        for {
+          _ <- sinkGood(env, ee)
+          good <- test.good
+          pii <- test.pii
+          bad <- test.bad
+        } yield {
+          bad should beLike { case Vector(bytes) =>
+            bytes must not be empty
+            bytes must have size (be_<=(2597))
+          }
+          (good should be empty)
+          (pii should be empty)
+
+          val jsonE = _root_.io.circe.parser.parse(new String(bad.head))
+          (jsonE.isRight should beTrue)
+
+          val payloadE = jsonE.right.get.hcursor.downField("data").get[String]("payload")
+          (payloadE.isRight should beTrue)
+
+          // payload is the original TSV encoded in base64
+          val tsv = ConversionUtils.tabSeparatedEnrichedEvent(ee)
+          val data = java.util.Base64.getDecoder.decode(payloadE.right.get)
+          (new String(data) must_== tsv)
         }
       }
     }
@@ -435,6 +772,32 @@ class EnrichSpec extends Specification with CatsIO with ScalaCheck {
           (bad should be empty)
           (pii should be empty)
         }
+      }
+    }
+  }
+
+  private def simpleCustomFormatTest(format: CustomOutputFormat) = {
+    val ee = new EnrichedEvent {
+      collector_tstamp = "2011-12-03T10:15:30"
+      event_id = "236392af-ffec-4def-a0de-86929e9615be"
+      v_collector = "test"
+      v_etl = "test"
+    }
+
+    TestEnvironment.make(Stream.empty).use { test =>
+      val env = test.env.copy(customOutputFormat = Some(format))
+      for {
+        _ <- sinkGood(env, ee)
+        good <- test.good
+        pii <- test.pii
+        bad <- test.bad
+      } yield {
+        (good.size must_== 1)
+        (bad should be empty)
+        (pii should be empty)
+
+        val jsonE = _root_.io.circe.parser.parse(new String(good.head.data))
+        (jsonE.isRight should beTrue)
       }
     }
   }

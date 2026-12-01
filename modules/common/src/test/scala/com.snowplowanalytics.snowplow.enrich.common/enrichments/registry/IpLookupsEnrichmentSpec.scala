@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2022 Snowplow Analytics Ltd. All rights reserved.
+ * Copyright (c) 2012-2023 Snowplow Analytics Ltd. All rights reserved.
  *
  * This program is licensed to you under the Apache License Version 2.0,
  * and you may not use this file except in compliance with the Apache License Version 2.0.
@@ -12,19 +12,27 @@
  */
 package com.snowplowanalytics.snowplow.enrich.common.enrichments.registry
 
-import cats.Id
 import cats.implicits._
 
-import com.snowplowanalytics.iglu.core.{SchemaKey, SchemaVer}
-import com.snowplowanalytics.maxmind.iplookups.model.IpLocation
-import com.snowplowanalytics.snowplow.enrich.common.utils.BlockerF
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
+
+import cats.effect.testing.specs2.CatsEffect
 
 import io.circe.literal._
 
 import org.specs2.Specification
 import org.specs2.matcher.DataTables
 
-class IpLookupsEnrichmentSpec extends Specification with DataTables {
+import com.snowplowanalytics.iglu.core.{SchemaKey, SchemaVer}
+
+import com.snowplowanalytics.maxmind.iplookups.model.IpLocation
+
+import com.snowplowanalytics.snowplow.enrich.common.SpecHelpers
+
+class IpLookupsEnrichmentSpec extends Specification with DataTables with CatsEffect {
+  val blockingEC = SpecHelpers.blockingEC
+
   def is = s2"""
   extractIpInformation should correctly extract location data from IP addresses where possible $e1
   extractIpInformation should correctly extract ISP data from IP addresses where possible      $e2
@@ -66,46 +74,48 @@ class IpLookupsEnrichmentSpec extends Specification with DataTables {
       "invalid IP address #1" !! "localhost" ! "AddressNotFoundException".asLeft.some |
       "invalid IP address #2" !! "hello" ! "UnknownHostException".asLeft.some |
       "valid IP address" !! "175.16.199.0" !
-        IpLocation( // Taken from scala-maxmind-geoip. See that test suite for other valid IP addresses
-          countryCode = "CN",
-          countryName = "China",
-          region = Some("22"),
-          city = Some("Changchun"),
-          latitude = 43.88f,
-          longitude = 125.3228f,
-          timezone = Some("Asia/Harbin"),
-          postalCode = None,
-          metroCode = None,
-          regionName = Some("Jilin Sheng"),
-          isInEuropeanUnion = false,
-          continent = "Asia",
-          accuracyRadius = 100
-        ).asRight.some |
+      IpLocation( // Taken from scala-maxmind-geoip. See that test suite for other valid IP addresses
+        countryCode = "CN",
+        countryName = "China",
+        region = Some("22"),
+        city = Some("Changchun"),
+        latitude = 43.88f,
+        longitude = 125.3228f,
+        timezone = Some("Asia/Harbin"),
+        postalCode = None,
+        metroCode = None,
+        regionName = Some("Jilin Sheng"),
+        isInEuropeanUnion = false,
+        continent = "Asia",
+        accuracyRadius = 100
+      ).asRight.some |
       "valid IP address with port" !! "175.16.199.0:8080" !
-        IpLocation( // Taken from scala-maxmind-geoip. See that test suite for other valid IP addresses
-          countryCode = "CN",
-          countryName = "China",
-          region = Some("22"),
-          city = Some("Changchun"),
-          latitude = 43.88f,
-          longitude = 125.3228f,
-          timezone = Some("Asia/Harbin"),
-          postalCode = None,
-          metroCode = None,
-          regionName = Some("Jilin Sheng"),
-          isInEuropeanUnion = false,
-          continent = "Asia",
-          accuracyRadius = 100
-        ).asRight.some |> { (_, ipAddress, expected) =>
-      (for {
-        e <- config.enrichment[Id](BlockerF.noop)
-        res <- e.extractIpInformation(ipAddress)
-      } yield res.ipLocation).map(_.leftMap(_.getClass.getSimpleName)) must_== expected
-    }
+      IpLocation( // Taken from scala-maxmind-geoip. See that test suite for other valid IP addresses
+        countryCode = "CN",
+        countryName = "China",
+        region = Some("22"),
+        city = Some("Changchun"),
+        latitude = 43.88f,
+        longitude = 125.3228f,
+        timezone = Some("Asia/Harbin"),
+        postalCode = None,
+        metroCode = None,
+        regionName = Some("Jilin Sheng"),
+        isInEuropeanUnion = false,
+        continent = "Asia",
+        accuracyRadius = 100
+      ).asRight.some |> { (_, ipAddress, expected) =>
+        (for {
+          ipLookup <- config.enrichment[IO](blockingEC)
+          result <- ipLookup.extractIpInformation(ipAddress)
+          ipLocation = result.ipLocation.map(_.leftMap(_.getClass.getSimpleName))
+        } yield ipLocation must beEqualTo(expected)).unsafeRunSync()
+      }
 
   def e2 =
-    config
-      .enrichment[Id](BlockerF.noop)
-      .extractIpInformation("70.46.123.145")
-      .isp must_== "FDN Communications".asRight.some
+    (for {
+      ipLookup <- config.enrichment[IO](blockingEC)
+      result <- ipLookup.extractIpInformation("70.46.123.145")
+      isp = result.isp
+    } yield isp must beEqualTo(Some(Right("FDN Communications")))).unsafeRunSync()
 }

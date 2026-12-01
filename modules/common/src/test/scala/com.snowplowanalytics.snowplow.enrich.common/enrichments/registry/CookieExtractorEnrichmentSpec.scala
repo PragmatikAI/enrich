@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2012-2022 Snowplow Analytics Ltd. All rights reserved.
+ * Copyright (c) 2012-2023 Snowplow Analytics Ltd. All rights reserved.
  * | *
  * This program is licensed to you under the Apache License Version 2.0,
  * and you may not use this file except in compliance with the Apache License Version 2.0.
@@ -14,9 +14,9 @@ package com.snowplowanalytics.snowplow.enrich.common.enrichments.registry
 
 import io.circe.literal._
 
-import com.snowplowanalytics.iglu.core.{SchemaKey, SchemaVer, SelfDescribingData}
-
 import org.specs2.Specification
+
+import com.snowplowanalytics.iglu.core.{SchemaKey, SchemaVer, SelfDescribingData}
 
 class CookieExtractorEnrichmentSpec extends Specification {
   def is = s2"""
@@ -67,8 +67,8 @@ class CookieExtractorEnrichmentSpec extends Specification {
     val actual = CookieExtractorEnrichment(cookieKeys)
       .extract(List("Cookie: " + cookies.mkString(";")))
 
-    actual must beLike {
-      case cookies @ _ :: _ :: _ :: _ :: _ :: Nil => cookies must_== expected
+    actual must beLike { case cookies @ _ :: _ :: _ :: _ :: _ :: Nil =>
+      cookies must_== expected
     }
   }
 }

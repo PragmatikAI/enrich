@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2019-2022 Snowplow Analytics Ltd. All rights reserved.
+ * Copyright (c) 2019-2023 Snowplow Analytics Ltd. All rights reserved.
  *
  * This program is licensed to you under the Apache License Version 2.0,
  * and you may not use this file except in compliance with the Apache License Version 2.0.
@@ -106,8 +106,8 @@ final case class YauaaEnrichment(cacheSize: Option[Int]) extends Enrichment {
       case _ =>
         val headerMap = headers
           .map(_.split(": ", 2))
-          .collect {
-            case Array(key, value) => key -> value.replaceAll("^\\s+", "")
+          .collect { case Array(key, value) =>
+            key -> value.replaceAll("^\\s+", "")
           }
           .toMap ++ Map("User-Agent" -> userAgent)
         val parsedUA = uaa.parse(headerMap.asJava)

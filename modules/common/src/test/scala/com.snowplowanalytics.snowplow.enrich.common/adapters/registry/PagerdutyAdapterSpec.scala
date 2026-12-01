@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2022 Snowplow Analytics Ltd. All rights reserved.
+ * Copyright (c) 2012-2023 Snowplow Analytics Ltd. All rights reserved.
  *
  * This program is licensed to you under the Apache License Version 2.0,
  * and you may not use this file except in compliance with the Apache License Version 2.0.
@@ -10,24 +10,25 @@
  * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the Apache License Version 2.0 for the specific language governing permissions and limitations there under.
  */
-package com.snowplowanalytics.snowplow.enrich.common
-package adapters
-package registry
+package com.snowplowanalytics.snowplow.enrich.common.adapters.registry
 
 import cats.data.NonEmptyList
 import cats.syntax.option._
-import com.snowplowanalytics.snowplow.badrows._
+import cats.effect.testing.specs2.CatsEffect
 import io.circe.literal._
 import org.joda.time.DateTime
 import org.specs2.Specification
 import org.specs2.matcher.{DataTables, ValidatedMatchers}
 
-import loaders._
-import utils.Clock._
+import com.snowplowanalytics.snowplow.badrows._
 
-import SpecHelpers._
+import com.snowplowanalytics.snowplow.enrich.common.adapters.RawEvent
+import com.snowplowanalytics.snowplow.enrich.common.loaders.CollectorPayload
 
-class PagerdutyAdapterSpec extends Specification with DataTables with ValidatedMatchers {
+import com.snowplowanalytics.snowplow.enrich.common.SpecHelpers
+import com.snowplowanalytics.snowplow.enrich.common.SpecHelpers._
+
+class PagerdutyAdapterSpec extends Specification with DataTables with ValidatedMatchers with CatsEffect {
   def is = s2"""
   reformatParameters must return an updated JSON whereby all null Strings have been replaced by null $e1
   reformatParameters must return an updated JSON where 'incident.xxx' is replaced by xxx             $e2
@@ -62,8 +63,8 @@ class PagerdutyAdapterSpec extends Specification with DataTables with ValidatedM
       "Valid, update one value" !! json"""{"type":"null"}""" ! json"""{"type":null}""" |
       "Valid, update multiple values" !! json"""{"type":"null","some":"null"}""" ! json"""{"type":null,"some":null}""" |
       "Valid, update nested values" !! json"""{"type": {"some":"null"}}""" ! json"""{"type":{"some":null}}""" |> { (_, input, expected) =>
-      adapterWithDefaultSchemas.reformatParameters(input) mustEqual expected
-    }
+        adapterWithDefaultSchemas.reformatParameters(input) mustEqual expected
+      }
 
   def e2 = {
     val json = json"""{"type":"incident.trigger"}"""
@@ -76,9 +77,9 @@ class PagerdutyAdapterSpec extends Specification with DataTables with ValidatedM
       "Valid, update one value" !! json"""{"created_on":"2014-11-12T18:53:47 00:00"}""" ! json"""{"created_on":"2014-11-12T18:53:47+00:00"}""" |
       "Valid, update multiple values" !! json"""{"created_on":"2014-11-12T18:53:47 00:00","last_status_change_on":"2014-11-12T18:53:47 00:00"}""" ! json"""{"created_on":"2014-11-12T18:53:47+00:00","last_status_change_on":"2014-11-12T18:53:47+00:00"}""" |
       "Valid, update nested values" !! json"""{"created_on":"2014-12-15T08:19:54Z","nested":{"created_on":"2014-11-12T18:53:47 00:00"}}""" ! json"""{"created_on":"2014-12-15T08:19:54Z","nested":{"created_on":"2014-11-12T18:53:47+00:00"}}""" |> {
-      (_, input, expected) =>
-        adapterWithDefaultSchemas.reformatParameters(input) mustEqual expected
-    }
+        (_, input, expected) =>
+          adapterWithDefaultSchemas.reformatParameters(input) mustEqual expected
+      }
 
   def e4 = {
     val bodyStr =
@@ -108,8 +109,8 @@ class PagerdutyAdapterSpec extends Specification with DataTables with ValidatedM
           """{"somekey":"key"}""".some,
           "field `messages` is not an array"
         ) |> { (_, input, expected) =>
-      adapterWithDefaultSchemas.payloadBodyToEvents(input) must beLeft(expected)
-    }
+        adapterWithDefaultSchemas.payloadBodyToEvents(input) must beLeft(expected)
+      }
 
   def e6 = {
     val bodyStr =
@@ -136,7 +137,7 @@ class PagerdutyAdapterSpec extends Specification with DataTables with ValidatedM
         Shared.context
       )
     )
-    adapterWithDefaultSchemas.toRawEvents(payload, SpecHelpers.client) must beValid(expected)
+    adapterWithDefaultSchemas.toRawEvents(payload, SpecHelpers.client).map(_ must beValid(expected))
   }
 
   def e7 = {
@@ -155,34 +156,46 @@ class PagerdutyAdapterSpec extends Specification with DataTables with ValidatedM
       adapterWithDefaultSchemas.EventSchemaMap,
       "no schema associated with the provided type parameter at index 0"
     )
-    adapterWithDefaultSchemas.toRawEvents(payload, SpecHelpers.client) must beInvalid(
-      NonEmptyList.one(expected)
-    )
+    adapterWithDefaultSchemas
+      .toRawEvents(payload, SpecHelpers.client)
+      .map(
+        _ must beInvalid(
+          NonEmptyList.one(expected)
+        )
+      )
   }
 
   def e8 = {
     val payload =
       CollectorPayload(Shared.api, Nil, ContentType.some, None, Shared.cljSource, Shared.context)
-    adapterWithDefaultSchemas.toRawEvents(payload, SpecHelpers.client) must beInvalid(
-      NonEmptyList.one(
-        FailureDetails.AdapterFailure
-          .InputData("body", None, "empty body: no events to process")
+    adapterWithDefaultSchemas
+      .toRawEvents(payload, SpecHelpers.client)
+      .map(
+        _ must beInvalid(
+          NonEmptyList.one(
+            FailureDetails.AdapterFailure
+              .InputData("body", None, "empty body: no events to process")
+          )
+        )
       )
-    )
   }
 
   def e9 = {
     val payload =
       CollectorPayload(Shared.api, Nil, None, "stub".some, Shared.cljSource, Shared.context)
-    adapterWithDefaultSchemas.toRawEvents(payload, SpecHelpers.client) must beInvalid(
-      NonEmptyList.one(
-        FailureDetails.AdapterFailure.InputData(
-          "contentType",
-          None,
-          "no content type: expected application/json"
+    adapterWithDefaultSchemas
+      .toRawEvents(payload, SpecHelpers.client)
+      .map(
+        _ must beInvalid(
+          NonEmptyList.one(
+            FailureDetails.AdapterFailure.InputData(
+              "contentType",
+              None,
+              "no content type: expected application/json"
+            )
+          )
         )
       )
-    )
   }
 
   def e10 = {
@@ -195,11 +208,15 @@ class PagerdutyAdapterSpec extends Specification with DataTables with ValidatedM
       Shared.cljSource,
       Shared.context
     )
-    adapterWithDefaultSchemas.toRawEvents(payload, SpecHelpers.client) must beInvalid(
-      NonEmptyList.one(
-        FailureDetails.AdapterFailure
-          .InputData("contentType", ct, "expected application/json")
+    adapterWithDefaultSchemas
+      .toRawEvents(payload, SpecHelpers.client)
+      .map(
+        _ must beInvalid(
+          NonEmptyList.one(
+            FailureDetails.AdapterFailure
+              .InputData("contentType", ct, "expected application/json")
+          )
+        )
       )
-    )
   }
 }

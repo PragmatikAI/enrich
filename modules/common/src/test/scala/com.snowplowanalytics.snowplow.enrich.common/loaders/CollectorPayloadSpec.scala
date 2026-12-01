@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2022 Snowplow Analytics Ltd. All rights reserved.
+ * Copyright (c) 2012-2023 Snowplow Analytics Ltd. All rights reserved.
  *
  * This program is licensed to you under the Apache License Version 2.0,
  * and you may not use this file except in compliance with the Apache License Version 2.0.
@@ -40,8 +40,8 @@ class CollectorPayloadSpec extends Specification with DataTables with ScalaCheck
         "Valid #3" !! "/i?foo=1&bar=2" ! true |
         "Invalid #1" !! "/blah/i" ! false |
         "Invalid #2" !! "i" ! false |> { (_, path, expected) =>
-        CollectorPayload.isIceRequest(path) must_== expected
-      }
+          CollectorPayload.isIceRequest(path) must_== expected
+        }
     }
   }
 

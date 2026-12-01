@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2021 Snowplow Analytics Ltd. All rights reserved.
+ * Copyright (c) 2012-2023 Snowplow Analytics Ltd. All rights reserved.
  *
  * This program is licensed to you under the Apache License Version 2.0,
  * and you may not use this file except in compliance with the Apache License Version 2.0.
@@ -13,8 +13,9 @@
 package com.snowplowanalytics.snowplow.enrich.common.fs2
 
 import cats.data.{Validated, ValidatedNel}
-import cats.effect.testing.specs2.CatsIO
-import cats.effect.{Blocker, IO}
+import cats.effect.testing.specs2.CatsEffect
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
 import cats.implicits._
 import com.snowplowanalytics.iglu.client.IgluCirceClient
 import com.snowplowanalytics.iglu.client.resolver.registries.Registry
@@ -25,8 +26,8 @@ import com.snowplowanalytics.snowplow.enrich.common.loaders._
 import com.snowplowanalytics.snowplow.enrich.common.outputs.EnrichedEvent
 import com.snowplowanalytics.snowplow.enrich.common.outputs.EnrichedEvent.toPartiallyEnrichedEvent
 import com.snowplowanalytics.snowplow.enrich.common.adapters.AdapterRegistry
-import com.snowplowanalytics.snowplow.enrich.common.SpecHelpers.adaptersSchemas
-import com.snowplowanalytics.snowplow.enrich.common.fs2.SpecHelpers._
+import com.snowplowanalytics.snowplow.enrich.common.adapters.registry.RemoteAdapter
+import com.snowplowanalytics.snowplow.enrich.common.fs2.SpecHelpers.adaptersSchemas
 import com.snowplowanalytics.snowplow.eventgen.runGen
 import com.snowplowanalytics.snowplow.eventgen.enrich.{SdkEvent => GenSdkEvent}
 import org.specs2.matcher.MustMatchers.{left => _, right => _}
@@ -38,18 +39,14 @@ import _root_.io.circe.parser.decode
 import _root_.io.circe.syntax._
 import _root_.io.circe.generic.auto._
 import _root_.io.circe.literal._
-import org.http4s.client.{Client => Http4sClient}
 import org.joda.time.DateTime
 import org.specs2.mutable.Specification
 import org.specs2.specification.core.{Fragment, Fragments}
 
 import java.time.Instant
-import scala.concurrent.ExecutionContext
 import scala.util.{Random, Try}
 
-import test.TestEnvironment
-
-class EventGenEtlPipelineSpec extends Specification with CatsIO {
+class EventGenEtlPipelineSpec extends Specification with CatsEffect {
 
   case class ContextMatcher(v: String)
 
@@ -82,15 +79,6 @@ class EventGenEtlPipelineSpec extends Specification with CatsIO {
     ip_organization: Option[String],
     ip_domain: Option[String],
     ip_netspeed: Option[String],
-//    page_url: Option[String],
-//    page_title: Option[String],
-//    page_referrer: Option[String],
-//    page_urlscheme: Option[String],
-//    page_urlhost: Option[String],
-//    page_urlport: Option[String],
-//    page_urlpath: Option[String],
-//    page_urlquery: Option[String],
-//    page_urlfragment: Option[String],
     refr_urlscheme: Option[String],
     refr_urlhost: Option[String],
     refr_urlport: Option[String],
@@ -121,7 +109,6 @@ class EventGenEtlPipelineSpec extends Specification with CatsIO {
     ti_category: Option[String],
     ti_price: Option[String],
     ti_quantity: Option[String],
-//    useragent: Option[String],
     br_name: Option[String],
     br_family: Option[String],
     br_version: Option[String],
@@ -175,10 +162,12 @@ class EventGenEtlPipelineSpec extends Specification with CatsIO {
 
   val rng: Random = new scala.util.Random(1L)
 
-  val adapterRegistry = new AdapterRegistry(adaptersSchemas = adaptersSchemas)
+  implicit val rl = SpecHelpers.registryLookup
+  val adapterRegistry = new AdapterRegistry(Map.empty[(String, String), RemoteAdapter[IO]], adaptersSchemas)
   val enrichmentReg = EnrichmentRegistry[IO]()
   val igluCentral = Registry.IgluCentral
-  val client = IgluCirceClient.parseDefault[IO](json"""
+  val client = IgluCirceClient.parseDefault[IO](
+    json"""
       {
         "schema": "iglu:com.snowplowanalytics.iglu/resolver-config/jsonschema/1-0-1",
         "data": {
@@ -207,13 +196,12 @@ class EventGenEtlPipelineSpec extends Specification with CatsIO {
           ]
         }
       }
-      """)
+      """,
+    maxJsonDepth = 40
+  )
   val processor = Processor("sce-test-suite", "1.0.0")
   val dateTime = DateTime.now()
   val process = Processor("EventGenEtlPipelineSpec", "v1")
-  val blocker: Blocker = Blocker.liftExecutionContext(ExecutionContext.global)
-
-  implicit val httpClient: Http4sClient[IO] = TestEnvironment.http4sClient
 
   def processEvents(e: CollectorPayload): IO[List[Validated[BadRow, EnrichedEvent]]] =
     EtlPipeline.processEvents[IO](
@@ -268,40 +256,39 @@ class EventGenEtlPipelineSpec extends Specification with CatsIO {
   val GeneratorTest: Fragments = Stream
     .repeatEval(IO.delay(runGen(GenSdkEvent.genPair(1, 10, Instant.now), rng)))
     .take(50)
-    .flatMap {
-      case (payload, events) =>
-        Stream
-          .emit(ThriftLoader.toCollectorPayload(payload.toRaw, process))
-          .covary[IO]
-          .through(rethrowBadRows)
-          .unNone
-          .evalMap(processEvents)
-          .flatMap(Stream.emits)
-          .through(rethrowBadRow)
-          .map(toPartiallyEnrichedEvent)
-          .map(_.asJson.foldWith(folder).noSpaces)
-          .map(decode[IntermediateEvent])
-          .rethrow
-          .map(IntermediateEvent.pad)
-          .map(Option[IntermediateEvent])
-          .zipAll(
-            Stream
-              .emits(events)
-              .covary[IO]
-              .map(_.toJson(false))
-              .map(_.foldWith(folder))
-              .map(_.noSpaces)
-              .map(
-                _.replaceAll(
-                  "iglu:com.snowplowanalytics.snowplow/contexts/jsonschema/1-0-0",
-                  "iglu:com.snowplowanalytics.snowplow/contexts/jsonschema/1-0-1"
-                )
+    .flatMap { case (payload, events) =>
+      Stream
+        .emit(ThriftLoader.toCollectorPayload(payload.toRaw, process))
+        .covary[IO]
+        .through(rethrowBadRows)
+        .unNone
+        .evalMap(processEvents)
+        .flatMap(Stream.emits)
+        .through(rethrowBadRow)
+        .map(toPartiallyEnrichedEvent)
+        .map(_.asJson.foldWith(folder).noSpaces)
+        .map(decode[IntermediateEvent])
+        .rethrow
+        .map(IntermediateEvent.pad)
+        .map(Option[IntermediateEvent])
+        .zipAll(
+          Stream
+            .emits(events)
+            .covary[IO]
+            .map(_.toJson(false))
+            .map(_.foldWith(folder))
+            .map(_.noSpaces)
+            .map(
+              _.replaceAll(
+                "iglu:com.snowplowanalytics.snowplow/contexts/jsonschema/1-0-0",
+                "iglu:com.snowplowanalytics.snowplow/contexts/jsonschema/1-0-1"
               )
-              .map(decode[IntermediateEvent])
-              .rethrow
-              .map(IntermediateEvent.pad)
-              .map(Option[IntermediateEvent])
-          )(None, None)
+            )
+            .map(decode[IntermediateEvent])
+            .rethrow
+            .map(IntermediateEvent.pad)
+            .map(Option[IntermediateEvent])
+        )(None, None)
     }
     .zipWithIndex
     .fold(
@@ -311,20 +298,22 @@ class EventGenEtlPipelineSpec extends Specification with CatsIO {
     }
     .map(matches =>
       "All elements of origin stream should match" >>
-        Fragment.foreach(matches.reverse) {
-          case (els, i) =>
-            s"Element $i should match the reference" >> {
-              els._1 must matchTo(els._2)
-            }
+        Fragment.foreach(matches.reverse) { case (els, i) =>
+          s"Element $i should match the reference" >> {
+            els._1 must matchTo(els._2)
+          }
         }
     )
-    .handleError { x =>
-      "No exception was thrown" >> {
-        x === None
-      }
-    }
     .compile
     .lastOrError
+    .attempt
+    .map[Fragments] {
+      case Right(fragments) => fragments
+      case Left(error) =>
+        s"Stream processing failed with error" >> {
+          failure(s"Unexpected error during event generation test: ${error.getMessage}")
+        }
+    }
     .unsafeRunSync()
 }
 

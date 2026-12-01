@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2022 Snowplow Analytics Ltd. All rights reserved.
+ * Copyright (c) 2022-2023 Snowplow Analytics Ltd. All rights reserved.
  *
  * This program is licensed to you under the Apache License Version 2.0,
  * and you may not use this file except in compliance with the Apache License Version 2.0.
@@ -15,16 +15,15 @@ package com.snowplowanalytics.snowplow.enrich.kinesis
 import java.util.UUID
 
 import scala.concurrent.duration._
-import scala.concurrent.ExecutionContext
 
 import org.slf4j.LoggerFactory
 
 import retry.syntax.all._
 import retry.RetryPolicies
 
-import cats.syntax.flatMap._
+import cats.effect.{IO, Resource}
 
-import cats.effect.{IO, Resource, Timer}
+import cats.effect.testing.specs2.CatsEffect
 
 import org.testcontainers.containers.{BindMode, GenericContainer => JGenericContainer, Network}
 import org.testcontainers.containers.wait.strategy.Wait
@@ -35,10 +34,7 @@ import com.dimafeng.testcontainers.GenericContainer
 import com.snowplowanalytics.snowplow.enrich.kinesis.enrichments.{Enrichment, Enrichments}
 import com.snowplowanalytics.snowplow.enrich.kinesis.generated.BuildInfo
 
-object Containers {
-
-  private val executionContext: ExecutionContext = ExecutionContext.global
-  implicit val ioTimer: Timer[IO] = IO.timer(executionContext)
+object Containers extends CatsEffect {
 
   private val network = Network.newNetwork()
 
@@ -80,7 +76,7 @@ object Containers {
     val streams = KinesisConfig.getStreams(uuid)
 
     val container = GenericContainer(
-      dockerImage = s"snowplow/snowplow-enrich-kinesis:${BuildInfo.version}-distroless",
+      dockerImage = s"snowplow/opensnowcat-enrich-kinesis:${BuildInfo.version}-distroless",
       env = Map(
         "AWS_REGION" -> KinesisConfig.region,
         "AWS_ACCESS_KEY_ID" -> "foo",
@@ -117,67 +113,67 @@ object Containers {
       waitStrategy = Wait.forLogMessage(s".*$waitLogMessage.*", 1)
     )
     container.container.withNetwork(network)
-    Resource.make (
+    Resource.make(
       IO(startLocalstack(needsLocalstack, KinesisConfig.region, streams)) >>
         IO(startContainerWithLogs(container.container, testName))
-    )(
-      e => IO(e.stop())
-    )
+    )(e => IO(e.stop()))
   }
 
-  def mysqlServer: Resource[IO, JGenericContainer[_]] = Resource.make {
-    val container = GenericContainer(
-      dockerImage = "mysql:8.0.31",
-      fileSystemBind = Seq(
-        GenericContainer.FileSystemBind(
-          "modules/kinesis/src/it/resources/mysql",
-          "/docker-entrypoint-initdb.d",
-          BindMode.READ_ONLY
-        )
-      ),
-      env = Map(
-        "MYSQL_RANDOM_ROOT_PASSWORD" -> "yes",
-        "MYSQL_DATABASE" -> "snowplow",
-        "MYSQL_USER" -> "enricher",
-        "MYSQL_PASSWORD" -> "supersecret1"
-      ),
-      waitStrategy = Wait.forLogMessage(".*ready for connections.*", 1)
-    )
-    container.underlyingUnsafeContainer.withNetwork(network)
-    container.underlyingUnsafeContainer.withNetworkAliases("mysql")
-    IO(container.start()) >> IO.pure(container.container)
-  } {
-    c => IO(c.stop())
-  }
+  def mysqlServer: Resource[IO, JGenericContainer[_]] =
+    Resource.make {
+      val container = GenericContainer(
+        dockerImage = "mysql:8.0.31",
+        fileSystemBind = Seq(
+          GenericContainer.FileSystemBind(
+            "modules/kinesis/src/it/resources/mysql",
+            "/docker-entrypoint-initdb.d",
+            BindMode.READ_ONLY
+          )
+        ),
+        env = Map(
+          "MYSQL_RANDOM_ROOT_PASSWORD" -> "yes",
+          "MYSQL_DATABASE" -> "snowplow",
+          "MYSQL_USER" -> "enricher",
+          "MYSQL_PASSWORD" -> "supersecret1"
+        ),
+        waitStrategy = Wait.forLogMessage(".*ready for connections.*", 1)
+      )
+      container.underlyingUnsafeContainer.withNetwork(network)
+      container.underlyingUnsafeContainer.withNetworkAliases("mysql")
+      IO(container.start()) >> IO.pure(container.container)
+    } { c =>
+      IO(c.stop())
+    }
 
-  def httpServer: Resource[IO, JGenericContainer[_]] = Resource.make {
-    val container = GenericContainer(
-      dockerImage = "nginx:1.23.2",
-      fileSystemBind = Seq(
-        GenericContainer.FileSystemBind(
-          "modules/kinesis/src/it/resources/nginx/default.conf",
-          "/etc/nginx/conf.d/default.conf",
-          BindMode.READ_ONLY
+  def httpServer: Resource[IO, JGenericContainer[_]] =
+    Resource.make {
+      val container = GenericContainer(
+        dockerImage = "nginx:1.23.2",
+        fileSystemBind = Seq(
+          GenericContainer.FileSystemBind(
+            "modules/kinesis/src/it/resources/nginx/default.conf",
+            "/etc/nginx/conf.d/default.conf",
+            BindMode.READ_ONLY
+          ),
+          GenericContainer.FileSystemBind(
+            "modules/kinesis/src/it/resources/nginx/.htpasswd",
+            "/etc/.htpasswd",
+            BindMode.READ_ONLY
+          ),
+          GenericContainer.FileSystemBind(
+            "modules/kinesis/src/it/resources/nginx/www",
+            "/usr/share/nginx/html",
+            BindMode.READ_ONLY
+          )
         ),
-        GenericContainer.FileSystemBind(
-          "modules/kinesis/src/it/resources/nginx/.htpasswd",
-          "/etc/.htpasswd",
-          BindMode.READ_ONLY
-        ),
-        GenericContainer.FileSystemBind(
-          "modules/kinesis/src/it/resources/nginx/www",
-          "/usr/share/nginx/html",
-          BindMode.READ_ONLY
-        )
-      ),
-      waitStrategy = Wait.forLogMessage(".*start worker processes.*", 1)
-    )
-    container.underlyingUnsafeContainer.withNetwork(network)
-    container.underlyingUnsafeContainer.withNetworkAliases("api")
-    IO(container.start()) >> IO.pure(container.container)
-  } {
-    c => IO(c.stop())
-  }
+        waitStrategy = Wait.forLogMessage(".*start worker processes.*", 1)
+      )
+      container.underlyingUnsafeContainer.withNetwork(network)
+      container.underlyingUnsafeContainer.withNetworkAliases("api")
+      IO(container.start()) >> IO.pure(container.container)
+    } { c =>
+      IO(c.stop())
+    }
 
   private def startContainerWithLogs(
     container: JGenericContainer[_],
@@ -200,9 +196,9 @@ object Containers {
     )
 
     IO(container.isRunning()).retryingOnFailures(
-      _ == false,
-      retryPolicy,
-      (_, _) => IO.unit
+      wasSuccessful = running => IO.pure(!running),
+      policy = retryPolicy,
+      onFailure = (_, _) => IO.unit
     )
   }
 
@@ -213,17 +209,18 @@ object Containers {
     needsLocalstack: Boolean,
     region: String,
     streams: KinesisConfig.Streams
-  ): Unit = synchronized {
-    if(needsLocalstack) {
-      localstack.start()
-      createStreams(
-        localstack,
-        localstackPort,
-        region,
-        streams
-      )
-    } else ()
-  }
+  ): Unit =
+    synchronized {
+      if (needsLocalstack) {
+        localstack.start()
+        createStreams(
+          localstack,
+          localstackPort,
+          region,
+          streams
+        )
+      } else ()
+    }
 
   private def createStreams(
     localstack: JGenericContainer[_],

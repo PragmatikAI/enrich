@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2022 Snowplow Analytics Ltd. All rights reserved.
+ * Copyright (c) 2020-2023 Snowplow Analytics Ltd. All rights reserved.
  *
  * This program is licensed to you under the Apache License Version 2.0,
  * and you may not use this file except in compliance with the Apache License Version 2.0.
@@ -12,12 +12,10 @@
  */
 package com.snowplowanalytics.snowplow.enrich.common.fs2
 
+import java.nio.charset.StandardCharsets
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.Base64
-import java.util.concurrent.TimeUnit
-
-import scala.concurrent.duration._
 
 import org.joda.time.DateTime
 
@@ -25,19 +23,17 @@ import cats.data.{NonEmptyList, ValidatedNel}
 import cats.{Monad, Parallel}
 import cats.implicits._
 
-import cats.effect.{Clock, Concurrent, ContextShift, ExitCase, Fiber, Sync, Timer}
+import cats.effect.kernel.{Async, Clock, Outcome, Sync, Temporal}
+import cats.effect.std.Queue
 import cats.effect.implicits._
 
-import fs2.concurrent.{NoneTerminatedQueue, Queue}
+import scala.concurrent.duration._
+
 import fs2.{Pipe, Stream}
-
 import _root_.io.sentry.SentryClient
-
 import _root_.io.circe.syntax._
-
 import org.typelevel.log4cats.Logger
 import org.typelevel.log4cats.slf4j.Slf4jLogger
-
 import com.snowplowanalytics.iglu.client.IgluCirceClient
 import com.snowplowanalytics.iglu.client.resolver.registries.RegistryLookup
 import com.snowplowanalytics.snowplow.badrows.{BadRow, Failure, Processor, Payload => BadRowPayload}
@@ -46,8 +42,9 @@ import com.snowplowanalytics.snowplow.enrich.common.outputs.EnrichedEvent
 import com.snowplowanalytics.snowplow.enrich.common.adapters.AdapterRegistry
 import com.snowplowanalytics.snowplow.enrich.common.loaders.{CollectorPayload, ThriftLoader}
 import com.snowplowanalytics.snowplow.enrich.common.enrichments.EnrichmentRegistry
-import com.snowplowanalytics.snowplow.enrich.common.utils.{ConversionUtils, HttpClient}
-import com.snowplowanalytics.snowplow.enrich.common.fs2.config.io.FeatureFlags
+import com.snowplowanalytics.snowplow.enrich.common.utils.ConversionUtils
+import com.snowplowanalytics.snowplow.enrich.common.fs2.config.io.{CustomOutputFormat, FeatureFlags}
+import com.snowplowanalytics.snowplow.enrich.common.fs2.utils.JsonOutputUtils
 
 object Enrich {
 
@@ -63,7 +60,7 @@ object Enrich {
    * [[Environment]] initialisation, then if `assetsUpdatePeriod` has been specified -
    * they'll be refreshed periodically by [[Assets.updateStream]]
    */
-  def run[F[_]: Concurrent: ContextShift: Clock: HttpClient: Parallel: Timer, A](env: Environment[F, A]): Stream[F, Unit] = {
+  def run[F[_]: Async: Temporal, A](env: Environment[F, A]): Stream[F, Unit] = {
     val enrichmentsRegistry: F[EnrichmentRegistry[F]] = env.enrichments.get.map(_.registry)
     val enrich: Enrich[F] = {
       implicit val rl: RegistryLookup[F] = env.registryLookup
@@ -84,23 +81,25 @@ object Enrich {
         .map(chunk => chunk.map(a => (a, env.getPayload(a))))
         .evalMap(chunk =>
           for {
-            begin <- Clock[F].realTime(TimeUnit.MILLISECONDS)
+            begin <- Clock[F].realTime
             result <-
-              env.semaphore.withPermit(
-                chunk.toList.map { case (orig, bytes) => enrich(bytes).map((orig, _)) }.parSequenceN(env.streamsSettings.concurrency.enrich)
-              )
-            end <- Clock[F].realTime(TimeUnit.MILLISECONDS)
-            _ <- Logger[F].debug(s"Chunk of size ${chunk.size} enriched in ${end - begin} ms")
+              env.semaphore.permit.use { _ =>
+                chunk.toList
+                  .map { case (orig, bytes) => enrich(bytes).map((orig, _)) }
+                  .parSequenceN(env.streamsSettings.concurrency.enrich.toInt)
+              }
+            end <- Clock[F].realTime
+            _ <- Logger[F].debug(s"Chunk of size ${chunk.size} enriched in ${end - begin}")
           } yield result
         )
 
     val sinkAndCheckpoint: Pipe[F, List[(A, Result)], Unit] =
       _.parEvalMap(env.streamsSettings.concurrency.sink)(chunk =>
         for {
-          begin <- Clock[F].realTime(TimeUnit.MILLISECONDS)
+          begin <- Clock[F].realTime
           result <- sinkChunk(chunk.map(_._2), env).as(chunk.map(_._1))
-          end <- Clock[F].realTime(TimeUnit.MILLISECONDS)
-          _ <- Logger[F].debug(s"Chunk of size ${chunk.size} sunk in ${end - begin} ms")
+          end <- Clock[F].realTime
+          _ <- Logger[F].debug(s"Chunk of size ${chunk.size} sunk in ${end - begin}")
         } yield result
       )
         .evalMap(env.checkpoint)
@@ -112,9 +111,9 @@ object Enrich {
    * Enrich a single `CollectorPayload` to get list of bad rows and/or enriched events
    * @return enriched event or bad row, along with the collector timestamp
    */
-  def enrichWith[F[_]: Clock: ContextShift: RegistryLookup: Sync: HttpClient](
+  def enrichWith[F[_]: RegistryLookup: Sync](
     enrichRegistry: F[EnrichmentRegistry[F]],
-    adapterRegistry: AdapterRegistry,
+    adapterRegistry: AdapterRegistry[F],
     igluClient: IgluCirceClient[F],
     sentry: Option[SentryClient],
     processor: Processor,
@@ -128,7 +127,7 @@ object Enrich {
 
     val result =
       for {
-        etlTstamp <- Clock[F].realTime(TimeUnit.MILLISECONDS).map(millis => new DateTime(millis))
+        etlTstamp <- Clock[F].realTime.map(time => new DateTime(time.toMillis))
         registry <- enrichRegistry
         enriched <- EtlPipeline.processEvents[F](
                       adapterRegistry,
@@ -160,7 +159,7 @@ object Enrich {
   ): F[Result] =
     for {
       _ <- Logger[F].error("Runtime exception during payload enrichment. CollectorPayload converted to generic_error and ack'ed")
-      now <- Clock[F].realTime(TimeUnit.MILLISECONDS).map(Instant.ofEpochMilli)
+      now <- Clock[F].realTimeInstant
       badRow = genericBadRow(original, now, error, processor)
       _ <- sentry match {
              case Some(client) =>
@@ -183,7 +182,7 @@ object Enrich {
     BadRow.GenericError(processor, failure, rawPayload)
   }
 
-  def sinkChunk[F[_]: Concurrent: Parallel, A](
+  def sinkChunk[F[_]: Parallel: Sync, A](
     chunk: List[Result],
     env: Environment[F, A]
   ): F[Unit] = {
@@ -194,7 +193,7 @@ object Enrich {
         .separate
 
     val (moreBad, good) = enriched.map { e =>
-      serializeEnriched(e, env.processor, env.streamsSettings.maxRecordSize)
+      serializeEnriched(e, env.processor, env.streamsSettings.maxRecordSize, env.customOutputFormat)
         .map(bytes => (e, AttributedData(bytes, env.goodPartitionKey(e), env.goodAttributes(e))))
     }.separate
 
@@ -210,7 +209,8 @@ object Enrich {
         env.piiPartitionKey,
         env.piiAttributes,
         env.processor,
-        env.streamsSettings.maxRecordSize
+        env.streamsSettings.maxRecordSize,
+        env.customOutputFormat
       ) *> env.metrics.enrichLatency(chunk.headOption.flatMap(_._2)),
       sinkBad(allBad, env.sinkBad, env.metrics.badCount)
     ).parSequence_
@@ -225,7 +225,8 @@ object Enrich {
     piiPartitionKey: EnrichedEvent => String,
     piiAttributes: EnrichedEvent => Map[String, String],
     processor: Processor,
-    maxRecordSize: Int
+    maxRecordSize: Int,
+    customOutputFormat: Option[CustomOutputFormat]
   ): F[Unit] = {
     val enriched = good.map(_._1)
     val serialized = good.map(_._2)
@@ -234,7 +235,8 @@ object Enrich {
                                                                                piiPartitionKey,
                                                                                piiAttributes,
                                                                                processor,
-                                                                               maxRecordSize
+                                                                               maxRecordSize,
+                                                                               customOutputFormat
     )
   }
 
@@ -251,14 +253,17 @@ object Enrich {
     partitionKey: EnrichedEvent => String,
     attributes: EnrichedEvent => Map[String, String],
     processor: Processor,
-    maxRecordSize: Int
+    maxRecordSize: Int,
+    customOutputFormat: Option[CustomOutputFormat]
   ): F[Unit] =
     maybeSink match {
       case Some(sink) =>
         val (bad, serialized) =
           enriched
             .flatMap(ConversionUtils.getPiiEvent(processor, _))
-            .map(e => serializeEnriched(e, processor, maxRecordSize).map(AttributedData(_, partitionKey(e), attributes(e))))
+            .map(e =>
+              serializeEnriched(e, processor, maxRecordSize, customOutputFormat).map(AttributedData(_, partitionKey(e), attributes(e)))
+            )
             .separate
         val logging =
           if (bad.nonEmpty)
@@ -273,21 +278,60 @@ object Enrich {
   def serializeEnriched(
     enriched: EnrichedEvent,
     processor: Processor,
-    maxRecordSize: Int
+    maxRecordSize: Int,
+    customOutputFormat: Option[CustomOutputFormat]
   ): Either[BadRow, Array[Byte]] = {
-    val asStr = ConversionUtils.tabSeparatedEnrichedEvent(enriched)
-    val asBytes = asStr.getBytes(UTF_8)
-    val size = asBytes.length
-    if (size > maxRecordSize) {
-      val msg = s"event passed enrichment but then exceeded the maximum allowed size $maxRecordSize bytes"
-      val br = BadRow
-        .SizeViolation(
+    val tsv = ConversionUtils.tabSeparatedEnrichedEvent(enriched)
+    lazy val base64TSV = Base64.getEncoder.encodeToString(tsv.getBytes(StandardCharsets.UTF_8))
+
+    val asStrE = customOutputFormat match {
+      case None => Right(tsv)
+      case Some(outputFormat) =>
+        val jsonE = com.snowplowanalytics.snowplow.analytics.scalasdk.Event
+          .parse(tsv)
+          .map(JsonOutputUtils.transformEventToJson(_, outputFormat))
+          .toEither
+
+        (outputFormat, jsonE) match {
+          case (_, Left(error)) =>
+            val badRow = BadRow.GenericError(
+              processor = processor,
+              failure = Failure.GenericFailure(Instant.now(), NonEmptyList(error.toString, List.empty)),
+              payload = BadRowPayload.RawPayload(base64TSV)
+            )
+            Left(badRow)
+
+          case (CustomOutputFormat.EventbridgeJson(payload, collector), Right(json)) =>
+            val output = JsonOutputUtils.serializeEventbridgeEvent(tsv, json, payload = payload, collector = collector)
+            Right(output.noSpaces)
+
+          case (CustomOutputFormat.FlattenedJson, Right(json)) => Right(json.noSpaces)
+          case (CustomOutputFormat.BigQueryJson, Right(json)) => Right(json.noSpaces)
+
+          case (CustomOutputFormat.SkinnyJson, Right(json)) =>
+            val output = JsonOutputUtils.serializeSkinnyJsonEvent(tsv, json)
+            Right(output.noSpaces)
+        }
+    }
+
+    asStrE.flatMap { asStr =>
+      val asBytes = asStr.getBytes(UTF_8)
+      val size = asBytes.length
+      if (size > maxRecordSize) {
+        val msg = s"event passed enrichment but then exceeded the maximum allowed size $maxRecordSize bytes"
+        val payload = customOutputFormat match {
+          case None => BadRowPayload.RawPayload(asStr.take(maxRecordSize * 8 / 10))
+          case Some(_) => BadRowPayload.RawPayload(base64TSV)
+        }
+
+        val br = BadRow.SizeViolation(
           processor,
           Failure.SizeViolation(Instant.now(), maxRecordSize, size, msg),
-          BadRowPayload.RawPayload(asStr.take(maxRecordSize * 8 / 10))
+          payload
         )
-      Left(br)
-    } else Right(asBytes)
+        Left(br)
+      } else Right(asBytes)
+    }
   }
 
   /**
@@ -321,44 +365,54 @@ object Enrich {
    * We use a queue as a level of indirection between the stream of enriched events and the sink + checkpointing.
    * When we receive a SIGINT or exception then we terminate the fiber by pushing a `None` to the queue.
    *
-   * The stream is only canc rrelled after the sink + checkpointing have been allowed to finish cleanly.
+   * The stream is only cancelled after the sink + checkpointing have been allowed to finish cleanly.
    * We must not terminate the source any earlier, because this would shutdown the kinesis scheduler too early,
    * and then we would not be able to checkpoint the outstanding records.
    */
-  private def runWithShutdown[F[_]: Concurrent: Sync: Timer, A](
+  private def runWithShutdown[F[_]: Async: Temporal, A](
     enriched: Stream[F, List[(A, Result)]],
     sinkAndCheckpoint: Pipe[F, List[(A, Result)], Unit]
   ): F[Unit] =
-    Queue.synchronousNoneTerminated[F, List[(A, Result)]].flatMap { queue =>
-      queue.dequeue
+    Queue.bounded[F, Option[List[(A, Result)]]](1).flatMap { queue =>
+      Stream
+        .fromQueueNoneTerminated(queue)
         .through(sinkAndCheckpoint)
-        .concurrently(enriched.evalMap(x => queue.enqueue1(Some(x))).onFinalize(queue.enqueue1(None)))
+        .concurrently(enriched.evalMap(x => queue.offer(Some(x))).onFinalize(queue.offer(None)))
         .compile
         .drain
         .start
-        .bracketCase(_.join) {
-          case (_, ExitCase.Completed) =>
-            // The source has completed "naturally", e.g. processed all input files in the directory
-            Sync[F].unit
-          case (fiber, ExitCase.Canceled) =>
-            // SIGINT received. We wait for the enriched events already in the queue to get sunk and checkpointed
-            terminateStream(queue, fiber)
-          case (fiber, ExitCase.Error(e)) =>
-            // Runtime exception in the stream of enriched events.
-            // We wait for the enriched events already in the queue to get sunk and checkpointed.
-            // We then raise the original exception
-            Logger[F].error(e)("Unexpected error in enrich") *>
-              terminateStream(queue, fiber).handleErrorWith { e2 =>
-                Logger[F].error(e2)("Error when terminating the stream")
-              } *> Sync[F].raiseError(e)
+        .flatMap { fiber =>
+          fiber.join.flatMap {
+            case Outcome.Succeeded(_) =>
+              // The source has completed "naturally", e.g. processed all input files in the directory
+              Async[F].unit
+            case Outcome.Canceled() =>
+              // SIGINT received. We wait for the enriched events already in the queue to get sunk and checkpointed
+              terminateStream(queue, fiber)
+            case Outcome.Errored(e) =>
+              // Runtime exception in the stream of enriched events.
+              // We wait for the enriched events already in the queue to get sunk and checkpointed.
+              // We then raise the original exception
+              Logger[F].error(e)("Unexpected error in enrich") >>
+                terminateStream(queue, fiber).handleErrorWith { e2 =>
+                  Logger[F].error(e2)("Error when terminating the stream")
+                } >> Async[F].raiseError(e)
+          }
         }
     }
 
-  private def terminateStream[F[_]: Concurrent: Sync: Timer, A](queue: NoneTerminatedQueue[F, A], fiber: Fiber[F, Unit]): F[Unit] =
+  private def terminateStream[F[_]: Async: Temporal, A](
+    queue: Queue[F, Option[A]],
+    fiber: cats.effect.Fiber[F, Throwable, Unit]
+  ): F[Unit] =
     for {
-      timeout <- Sync[F].pure(5.minutes)
+      timeout <- Temporal[F].pure(5.minutes)
       _ <- Logger[F].warn(s"Terminating enrich stream. Waiting $timeout for it to complete")
-      _ <- queue.enqueue1(None)
-      _ <- fiber.join.timeoutTo(timeout, Logger[F].warn(s"Stream not complete after $timeout, canceling") *> fiber.cancel)
+      _ <- queue.offer(None)
+      _ <- fiber.join.timeoutTo(
+             timeout,
+             Logger[F].warn(s"Stream not complete after $timeout, canceling") >>
+               fiber.cancel.as(Outcome.Canceled[F, Throwable, Unit](): Outcome[F, Throwable, Unit])
+           )
     } yield ()
 }

@@ -12,16 +12,16 @@
  */
 package com.snowplowanalytics.snowplow.enrich.kinesis
 
-import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
 import java.util.UUID
 
-import scala.collection.JavaConverters._
+import scala.jdk.CollectionConverters._
 
 import cats.implicits._
 import cats.{Monoid, Parallel}
 
-import cats.effect.{Blocker, Concurrent, ContextShift, Resource, Sync, Timer}
-import cats.effect.concurrent.Ref
+import cats.effect.{Resource, Sync}
+import cats.effect.kernel.{Async, Ref}
 
 import org.typelevel.log4cats.Logger
 import org.typelevel.log4cats.slf4j.Slf4jLogger
@@ -29,10 +29,10 @@ import org.typelevel.log4cats.slf4j.Slf4jLogger
 import retry.syntax.all._
 import retry.RetryPolicy
 
-import com.amazonaws.client.builder.AwsClientBuilder.EndpointConfiguration
-
-import com.amazonaws.services.kinesis.model._
-import com.amazonaws.services.kinesis.{AmazonKinesis, AmazonKinesisClientBuilder}
+import software.amazon.awssdk.core.SdkBytes
+import software.amazon.awssdk.regions.Region
+import software.amazon.awssdk.services.kinesis.KinesisClient
+import software.amazon.awssdk.services.kinesis.model._
 
 import com.snowplowanalytics.snowplow.enrich.common.fs2.{AttributedByteSink, AttributedData, ByteSink}
 import com.snowplowanalytics.snowplow.enrich.common.fs2.config.io.Output
@@ -43,16 +43,14 @@ object Sink {
   private implicit def unsafeLogger[F[_]: Sync]: Logger[F] =
     Slf4jLogger.getLogger[F]
 
-  def init[F[_]: Concurrent: ContextShift: Parallel: Timer](
-    blocker: Blocker,
+  def init[F[_]: Async: Parallel](
     output: Output
   ): Resource[F, ByteSink[F]] =
     for {
-      sink <- initAttributed(blocker, output)
+      sink <- initAttributed(output)
     } yield (records: List[Array[Byte]]) => sink(records.map(AttributedData(_, UUID.randomUUID().toString, Map.empty)))
 
-  def initAttributed[F[_]: Concurrent: ContextShift: Parallel: Timer](
-    blocker: Blocker,
+  def initAttributed[F[_]: Async: Parallel](
     output: Output
   ): Resource[F, AttributedByteSink[F]] =
     output match {
@@ -60,8 +58,8 @@ object Sink {
         o.region.orElse(getRuntimeRegion) match {
           case Some(region) =>
             for {
-              producer <- Resource.eval[F, AmazonKinesis](mkProducer(o, region))
-            } yield records => writeToKinesis(blocker, o, producer, toKinesisRecords(records))
+              producer <- mkProducer(o, region)
+            } yield (records: List[AttributedData[Array[Byte]]]) => writeToKinesis(o, producer, toKinesisRecords(records))
           case None =>
             Resource.eval(Sync[F].raiseError(new RuntimeException(s"Region not found in the config and in the runtime")))
         }
@@ -72,23 +70,23 @@ object Sink {
   private def mkProducer[F[_]: Sync](
     config: Output.Kinesis,
     region: String
-  ): F[AmazonKinesis] =
-    for {
-      builder <- Sync[F].delay(AmazonKinesisClientBuilder.standard)
-      withEndpoint <- config.customEndpoint match {
-                        case Some(endpoint) =>
-                          Sync[F].delay(builder.withEndpointConfiguration(new EndpointConfiguration(endpoint.toString, region)))
-                        case None =>
-                          Sync[F].delay(builder.withRegion(region))
-                      }
-      kinesis <- Sync[F].delay(withEndpoint.build())
-      _ <- streamExists(kinesis, config.streamName)
-    } yield kinesis
+  ): Resource[F, KinesisClient] =
+    Resource
+      .fromAutoCloseable(Sync[F].delay {
+        val builder = KinesisClient
+          .builder()
+          .region(Region.of(region))
+        config.customEndpoint
+          .map(builder.endpointOverride)
+          .getOrElse(builder)
+          .build()
+      })
+      .evalTap(kinesis => streamExists(kinesis, config.streamName))
 
-  private def streamExists[F[_]: Sync](kinesis: AmazonKinesis, stream: String): F[Unit] =
+  private def streamExists[F[_]: Sync](kinesis: KinesisClient, stream: String): F[Unit] =
     for {
-      described <- Sync[F].delay(kinesis.describeStream(stream))
-      status = described.getStreamDescription.getStreamStatus
+      described <- Sync[F].delay(kinesis.describeStream(DescribeStreamRequest.builder().streamName(stream).build()))
+      status = described.streamDescription.streamStatus.toString
       exists <- status match {
                   case "ACTIVE" | "UPDATING" =>
                     Sync[F].unit
@@ -97,10 +95,9 @@ object Sink {
                 }
     } yield exists
 
-  private def writeToKinesis[F[_]: ContextShift: Parallel: Sync: Timer](
-    blocker: Blocker,
+  private def writeToKinesis[F[_]: Async: Parallel](
     config: Output.Kinesis,
-    kinesis: AmazonKinesis,
+    kinesis: KinesisClient,
     records: List[PutRecordsRequestEntry]
   ): F[Unit] = {
     val policyForErrors = Retries.fullJitter[F](config.backoffPolicy)
@@ -110,7 +107,7 @@ object Sink {
       for {
         records <- ref.get
         failures <- group(records, config.recordLimit, config.byteLimit, getRecordSize)
-                      .parTraverse(g => tryWriteToKinesis(blocker, config, kinesis, g, policyForErrors))
+                      .parTraverse(g => tryWriteToKinesis(config, kinesis, g, policyForErrors))
         flattened = failures.flatten
         _ <- ref.set(flattened)
       } yield flattened
@@ -120,11 +117,10 @@ object Sink {
       failures <- runAndCaptureFailures(ref)
                     .retryingOnFailures(
                       policy = policyForThrottling,
-                      wasSuccessful = _.isEmpty,
-                      onFailure = {
-                        case (result, retryDetails) =>
-                          val msg = failureMessageForThrottling(result, config.streamName)
-                          Logger[F].warn(s"$msg (${retryDetails.retriesSoFar} retries from cats-retry)")
+                      wasSuccessful = l => Sync[F].pure(l.isEmpty),
+                      onFailure = { case (result, retryDetails) =>
+                        val msg = failureMessageForThrottling(result, config.streamName)
+                        Logger[F].warn(s"$msg (${retryDetails.retriesSoFar} retries from cats-retry)")
                       }
                     )
       _ <- if (failures.isEmpty) Sync[F].unit
@@ -150,24 +146,23 @@ object Sink {
     )
 
     records
-      .foldLeft(List.empty[Batch]) {
-        case (acc, record) =>
-          val recordSize = getRecordSize(record)
-          acc match {
-            case head :: tail =>
-              if (head.count + 1 > recordLimit || head.size + recordSize > sizeLimit)
-                List(Batch(recordSize, 1, List(record))) ++ List(head) ++ tail
-              else
-                List(Batch(head.size + recordSize, head.count + 1, record :: head.records)) ++ tail
-            case Nil =>
-              List(Batch(recordSize, 1, List(record)))
-          }
+      .foldLeft(List.empty[Batch]) { case (acc, record) =>
+        val recordSize = getRecordSize(record)
+        acc match {
+          case head :: tail =>
+            if (head.count + 1 > recordLimit || head.size + recordSize > sizeLimit)
+              List(Batch(recordSize, 1, List(record))) ++ List(head) ++ tail
+            else
+              List(Batch(head.size + recordSize, head.count + 1, record :: head.records)) ++ tail
+          case Nil =>
+            List(Batch(recordSize, 1, List(record)))
+        }
       }
       .map(_.records)
   }
 
   private def getRecordSize(record: PutRecordsRequestEntry) =
-    record.getData.array.size + record.getPartitionKey.getBytes.size
+    record.data().asByteArray().length + record.partitionKey().getBytes(StandardCharsets.UTF_8).length
 
   /**
    * Try writing a batch, and returns a list of the failures to be retried:
@@ -176,24 +171,22 @@ object Sink {
    *  If we are throttled by kinesis, the list contains throttled records and records that gave internal errors.
    *  If there is an exception, or if all records give internal errors, then we retry using the policy.
    */
-  private def tryWriteToKinesis[F[_]: ContextShift: Sync: Timer](
-    blocker: Blocker,
+  private def tryWriteToKinesis[F[_]: Async](
     config: Output.Kinesis,
-    kinesis: AmazonKinesis,
+    kinesis: KinesisClient,
     records: List[PutRecordsRequestEntry],
     retryPolicy: RetryPolicy[F]
   ): F[Vector[PutRecordsRequestEntry]] =
     Logger[F].debug(s"Writing ${records.size} records to ${config.streamName}") *>
-      blocker
-        .blockOn(Sync[F].delay(putRecords(kinesis, config.streamName, records)))
+      Async[F]
+        .blocking(putRecords(kinesis, config.streamName, records))
         .map(TryBatchResult.build(records, _))
         .retryingOnFailuresAndAllErrors(
           policy = retryPolicy,
-          wasSuccessful = r => !r.shouldRetrySameBatch,
-          onFailure = {
-            case (result, retryDetails) =>
-              val msg = failureMessageForInternalErrors(records, config.streamName, result)
-              Logger[F].error(s"$msg (${retryDetails.retriesSoFar} retries from cats-retry)")
+          wasSuccessful = r => Sync[F].pure(!r.shouldRetrySameBatch),
+          onFailure = { case (result, retryDetails) =>
+            val msg = failureMessageForInternalErrors(records, config.streamName, result)
+            Logger[F].error(s"$msg (${retryDetails.retriesSoFar} retries from cats-retry)")
           },
           onError = (exception, retryDetails) =>
             Logger[F]
@@ -210,11 +203,11 @@ object Sink {
 
   private def toKinesisRecords(records: List[AttributedData[Array[Byte]]]): List[PutRecordsRequestEntry] =
     records.map { r =>
-      val data = ByteBuffer.wrap(r.data)
-      val prre = new PutRecordsRequestEntry()
-      prre.setPartitionKey(r.partitionKey)
-      prre.setData(data)
-      prre
+      PutRecordsRequestEntry
+        .builder()
+        .partitionKey(r.partitionKey)
+        .data(SdkBytes.fromByteArray(r.data))
+        .build()
     }
 
   /**
@@ -250,36 +243,34 @@ object Sink {
           )
       }
 
-    def build(records: List[PutRecordsRequestEntry], prr: PutRecordsResult): TryBatchResult =
-      if (prr.getFailedRecordCount.toInt =!= 0)
+    def build(records: List[PutRecordsRequestEntry], prr: PutRecordsResponse): TryBatchResult =
+      if (prr.failedRecordCount().toInt =!= 0)
         records
-          .zip(prr.getRecords.asScala)
-          .foldMap {
-            case (orig, recordResult) =>
-              Option(recordResult.getErrorCode) match {
-                case None =>
-                  TryBatchResult(Vector.empty, true, false, None)
-                case Some("ProvisionedThroughputExceededException") =>
-                  TryBatchResult(Vector(orig), false, true, None)
-                case Some(_) =>
-                  TryBatchResult(Vector(orig), false, false, Option(recordResult.getErrorMessage))
-              }
+          .zip(prr.records().asScala)
+          .foldMap { case (orig, recordResult) =>
+            Option(recordResult.errorCode()) match {
+              case None =>
+                TryBatchResult(Vector.empty, true, false, None)
+              case Some("ProvisionedThroughputExceededException") =>
+                TryBatchResult(Vector(orig), false, true, None)
+              case Some(_) =>
+                TryBatchResult(Vector(orig), false, false, Option(recordResult.errorMessage()))
+            }
           }
       else
         TryBatchResult(Vector.empty, true, false, None)
   }
 
   private def putRecords(
-    kinesis: AmazonKinesis,
+    kinesis: KinesisClient,
     streamName: String,
     records: List[PutRecordsRequestEntry]
-  ): PutRecordsResult = {
-    val putRecordsRequest = {
-      val prr = new PutRecordsRequest()
-      prr.setStreamName(streamName)
-      prr.setRecords(records.asJava)
-      prr
-    }
+  ): PutRecordsResponse = {
+    val putRecordsRequest = PutRecordsRequest
+      .builder()
+      .streamName(streamName)
+      .records(records.asJava)
+      .build()
     kinesis.putRecords(putRecordsRequest)
   }
 

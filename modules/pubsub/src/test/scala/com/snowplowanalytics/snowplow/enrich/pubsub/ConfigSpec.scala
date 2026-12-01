@@ -23,7 +23,7 @@ import cats.effect.IO
 
 import org.http4s.Uri
 
-import cats.effect.testing.specs2.CatsIO
+import cats.effect.testing.specs2.CatsEffect
 
 import com.snowplowanalytics.snowplow.enrich.common.fs2.config._
 
@@ -31,7 +31,7 @@ import com.snowplowanalytics.snowplow.enrich.common.SpecHelpers.adaptersSchemas
 
 import org.specs2.mutable.Specification
 
-class ConfigSpec extends Specification with CatsIO {
+class ConfigSpec extends Specification with CatsEffect {
 
   "parse" should {
     "parse reference example for PubSub" in {
@@ -95,7 +95,7 @@ class ConfigSpec extends Specification with CatsIO {
           false,
           15.minutes,
           "POST",
-          "collector-g.snowplowanalytics.com",
+          "sp.snowcatcloud.com",
           443,
           true,
           Some("my_pipeline"),
@@ -113,15 +113,18 @@ class ConfigSpec extends Specification with CatsIO {
           io.Experimental(
             Some(
               io.Metadata(
-                Uri.uri("https://my_pipeline.my_domain.com/iglu"),
+                Uri.unsafeFromString("https://my_pipeline.my_domain.com/iglu"),
                 5.minutes,
                 UUID.fromString("c5f3a09f-75f8-4309-bec5-fea560f78455"),
                 UUID.fromString("75a13583-5c99-40e3-81fc-541084dfc784")
               )
-            )
+            ),
+            None
           )
         ),
-        adaptersSchemas
+        adaptersSchemas,
+        io.BlobStorageClients(gcs = true, s3 = false, azureStorage = None),
+        maxJsonDepth = 40
       )
       ConfigFile.parse[IO](configPath.asRight).value.map(result => result must beRight(expected))
     }
@@ -176,7 +179,7 @@ class ConfigSpec extends Specification with CatsIO {
           false,
           15.minutes,
           "POST",
-          "collector-g.snowplowanalytics.com",
+          "sp.snowcatcloud.com",
           443,
           true,
           None,
@@ -191,7 +194,9 @@ class ConfigSpec extends Specification with CatsIO {
           false
         ),
         None,
-        adaptersSchemas
+        adaptersSchemas,
+        io.BlobStorageClients(gcs = true, s3 = false, azureStorage = None),
+        maxJsonDepth = 40
       )
       ConfigFile.parse[IO](configPath.asRight).value.map(result => result must beRight(expected))
     }

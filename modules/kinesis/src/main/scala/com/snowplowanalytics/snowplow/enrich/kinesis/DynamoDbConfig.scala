@@ -12,7 +12,8 @@
  */
 package com.snowplowanalytics.snowplow.enrich.kinesis
 
-import cats.effect.{Blocker, ContextShift, Resource, Sync, Timer}
+import cats.effect.{Resource, Sync}
+import cats.effect.kernel.Async
 
 import cats.Applicative
 import cats.implicits._
@@ -24,14 +25,14 @@ import com.typesafe.config.{ConfigFactory, ConfigValueFactory}
 
 import retry.{RetryDetails, RetryPolicies, RetryPolicy, retryingOnSomeErrors}
 
-import scala.collection.JavaConverters._
+import scala.jdk.CollectionConverters._
 import scala.concurrent.duration.DurationLong
 import scala.util.control.NonFatal
 
-import com.amazonaws.AmazonClientException
-import com.amazonaws.services.dynamodbv2.model.ScanRequest
-import com.amazonaws.services.dynamodbv2.document.DynamoDB
-import com.amazonaws.services.dynamodbv2.{AmazonDynamoDB, AmazonDynamoDBClientBuilder}
+import software.amazon.awssdk.core.exception.SdkException
+import software.amazon.awssdk.regions.Region
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient
+import software.amazon.awssdk.services.dynamodb.model.{AttributeValue, GetItemRequest, ScanRequest}
 
 import com.snowplowanalytics.iglu.core.{SchemaKey, SchemaVer}
 
@@ -55,76 +56,78 @@ object DynamoDbConfig {
    * Retrieves JSONs from DynamoDB if cli arguments start with dynamodb:
    *  and passes them as base64 encoded JSONs
    */
-  def updateCliConfig[F[_]: ContextShift: Sync: Timer](blocker: Blocker, original: CliConfig): F[CliConfig] =
+  def updateCliConfig[F[_]: Async](original: CliConfig): F[CliConfig] =
     for {
-      resolver <- updateArg[F](blocker, original.resolver, getResolver[F])
-      enrichments <- updateArg[F](blocker, original.enrichments, getEnrichments[F])
+      resolver <- updateArg[F](original.resolver, getResolver[F])
+      enrichments <- updateArg[F](original.enrichments, getEnrichments[F])
       updated = original.copy(resolver = resolver, enrichments = enrichments)
     } yield updated
 
-  private def updateArg[F[_]: ContextShift: Sync: Timer](
-    blocker: Blocker,
+  private def updateArg[F[_]: Async](
     orig: EncodedHoconOrPath,
-    getConfig: (Blocker, String, String, String) => F[Base64Hocon]
+    getConfig: (String, String, String) => F[Base64Hocon]
   ): F[EncodedHoconOrPath] =
     orig match {
       case Left(encoded) => Sync[F].pure(Left(encoded))
       case Right(path) =>
         path.toString match {
-          case dynamoDbRegex(region, table, key) => getConfig(blocker, region, table, key).map(Left(_))
+          case dynamoDbRegex(region, table, key) => getConfig(region, table, key).map(Left(_))
           case _ => Sync[F].pure(Right(path))
         }
     }
 
-  private def getResolver[F[_]: ContextShift: Sync: Timer](
-    blocker: Blocker,
+  private def getResolver[F[_]: Async](
     region: String,
     table: String,
     key: String
-  ): F[Base64Hocon] = {
-    val dynamoDBResource = for {
-      client <- mkClient[F](region)
-      api <- Resource.make(Sync[F].delay(new DynamoDB(client)))(a => Sync[F].delay(a.shutdown()))
-    } yield api
-    dynamoDBResource.use { dynamoDB =>
+  ): F[Base64Hocon] =
+    mkClient[F](region).use { dynamoDBClient =>
       for {
         _ <- unsafeLogger.info(s"Retrieving resolver in DynamoDB $region/$table/$key")
-        item <- withRetry(blocker.blockOn(Sync[F].delay(dynamoDB.getTable(table).getItem("id", key))))
-        jsonStr <- Option(item).flatMap(i => Option(i.getString("json"))) match {
+        getItemRequest = GetItemRequest
+                           .builder()
+                           .tableName(table)
+                           .key(Map("id" -> AttributeValue.builder().s(key).build()).asJava)
+                           .build()
+        response <- withRetry(Async[F].blocking(dynamoDBClient.getItem(getItemRequest)))
+        jsonStr <- Option(response.item())
+                     .flatMap(item => Option(item.get("json")))
+                     .flatMap(av => Option(av.s())) match {
                      case Some(content) =>
                        Sync[F].pure(content)
                      case None =>
                        Sync[F].raiseError[String](new RuntimeException(s"Can't retrieve resolver in DynamoDB at $region/$table/$key"))
                    }
-        tsConfig <- Sync[F].delay(ConfigFactory.parseString(jsonStr)).adaptError {
-                      case e => new RuntimeException("Cannot parse resolver from dynamodb", e)
+        tsConfig <- Sync[F].delay(ConfigFactory.parseString(jsonStr)).adaptError { case e =>
+                      new RuntimeException("Cannot parse resolver from dynamodb", e)
                     }
       } yield Base64Hocon(tsConfig)
     }
-  }
 
-  private def getEnrichments[F[_]: ContextShift: Sync: Timer](
-    blocker: Blocker,
+  private def getEnrichments[F[_]: Async](
     region: String,
     table: String,
     prefix: String
   ): F[Base64Hocon] =
     mkClient[F](region).use { dynamoDBClient =>
-      // Assumes that the table is small and contains only the config
-      val scanRequest = new ScanRequest().withTableName(table)
+      val scanRequest = ScanRequest.builder().tableName(table).build()
       for {
         _ <- unsafeLogger.info(s"Retrieving enrichments in DynamoDB $region/$table/$prefix*")
-        scanned <- withRetry(blocker.blockOn(Sync[F].delay(dynamoDBClient.scan(scanRequest))))
-        values = scanned.getItems().asScala.collect {
-                   case map if Option(map.get("id")).exists(_.getS.startsWith(prefix)) && map.containsKey("json") =>
-                     map.get("json").getS()
-                 }
+        scanned <- withRetry(Async[F].blocking(dynamoDBClient.scan(scanRequest)))
+        values = scanned
+                   .items()
+                   .asScala
+                   .collect {
+                     case map if Option(map.get("id")).exists(_.s.startsWith(prefix)) && map.containsKey("json") =>
+                       Option(map.get("json").s())
+                   }
+                   .flatten
         hocons <- values.toList
                     .traverse { jsonStr =>
                       Sync[F].delay(ConfigFactory.parseString(jsonStr))
                     }
-                    .adaptError {
-                      case e => new RuntimeException("Cannot parse enrichment config from dynamodb", e)
+                    .adaptError { case e =>
+                      new RuntimeException("Cannot parse enrichment config from dynamodb", e)
                     }
       } yield {
         val tsConfig = ConfigFactory
@@ -135,25 +138,25 @@ object DynamoDbConfig {
       }
     }
 
-  private def mkClient[F[_]: Sync](region: String): Resource[F, AmazonDynamoDB] =
-    Resource.make(Sync[F].delay {
-      AmazonDynamoDBClientBuilder
-        .standard()
-        .withRegion(region)
+  private def mkClient[F[_]: Sync](region: String): Resource[F, DynamoDbClient] =
+    Resource.fromAutoCloseable(Sync[F].delay {
+      DynamoDbClient
+        .builder()
+        .region(Region.of(region))
         .build()
-    })(c => Sync[F].delay(c.shutdown))
+    })
 
-  private def withRetry[F[_]: Sync: Timer, A](f: F[A]): F[A] =
-    retryingOnSomeErrors[A](retryPolicy[F], worthRetrying, onError[F])(f)
+  private def withRetry[F[_]: Async, A](f: F[A]): F[A] =
+    retryingOnSomeErrors[A](retryPolicy[F], worthRetrying[F], onError[F])(f)
 
   private def retryPolicy[F[_]: Applicative]: RetryPolicy[F] =
     RetryPolicies.fullJitter[F](1500.milliseconds).join(RetryPolicies.limitRetries[F](5))
 
-  private def worthRetrying(e: Throwable): Boolean =
-    e match {
-      case ace: AmazonClientException if ace.isRetryable => true
+  private def worthRetrying[F[_]: Applicative](e: Throwable): F[Boolean] =
+    Applicative[F].pure(e match {
+      case sdke: SdkException if sdke.retryable() => true
       case NonFatal(_) => false
-    }
+    })
 
   private def onError[F[_]: Sync](error: Throwable, details: RetryDetails): F[Unit] =
     if (details.givingUp)

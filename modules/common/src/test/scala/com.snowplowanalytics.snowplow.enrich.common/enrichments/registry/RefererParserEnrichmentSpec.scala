@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2022 Snowplow Analytics Ltd. All rights reserved.
+ * Copyright (c) 2012-2023 Snowplow Analytics Ltd. All rights reserved.
  *
  * This program is licensed to you under the Apache License Version 2.0,
  * and you may not use this file except in compliance with the Apache License Version 2.0.
@@ -14,23 +14,28 @@ package com.snowplowanalytics.snowplow.enrich.common.enrichments.registry
 
 import java.net.URI
 
-import cats.Id
 import cats.data.EitherT
 import cats.syntax.either._
 
-import io.circe.literal._
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
 
-import com.snowplowanalytics.iglu.core.{SchemaKey, SchemaVer}
-import com.snowplowanalytics.refererparser._
+import cats.effect.testing.specs2.CatsEffect
+
+import io.circe.literal._
 
 import org.specs2.Specification
 import org.specs2.matcher.DataTables
+
+import com.snowplowanalytics.iglu.core.{SchemaKey, SchemaVer}
+
+import com.snowplowanalytics.refererparser._
 
 /**
  * A small selection of tests partially borrowed from referer-parser.
  * This is a very imcomplete set - more a tripwire than an exhaustive test.
  */
-class RefererParserEnrichmentSpec extends Specification with DataTables {
+class RefererParserEnrichmentSpec extends Specification with DataTables with CatsEffect {
   def is = s2"""
   parsing referer URIs should work                     $e1
   tabs and newlines in search terms should be replaced $e2
@@ -59,11 +64,11 @@ class RefererParserEnrichmentSpec extends Specification with DataTables {
       "Unknown referer" !! "http://www.spyfu.com/domain.aspx?d=3897225171967988459" ! UnknownReferer(
         Medium.Unknown
       ) |> { (_, refererUri, referer) =>
-      (for {
-        c <- EitherT.fromEither[Id](
-               RefererParserEnrichment
-                 .parse(
-                   json"""{
+        (for {
+          c <- EitherT.fromEither[IO](
+                 RefererParserEnrichment
+                   .parse(
+                     json"""{
               "name": "referer_parser",
               "vendor": "com.snowplowanalytics.snowplow",
               "enabled": true,
@@ -73,27 +78,29 @@ class RefererParserEnrichmentSpec extends Specification with DataTables {
                 "database": "referer-tests.json"
               }
             }""",
-                   SchemaKey(
-                     "com.snowplowanalytics.snowplow",
-                     "referer_parser",
-                     "jsonschema",
-                     SchemaVer.Full(2, 0, 0)
-                   ),
-                   true
-                 )
-                 .toEither
-                 .leftMap(_.head)
-             )
-        e <- c.enrichment[Id]
-        res = e.extractRefererDetails(new URI(refererUri), PageHost)
-      } yield res).value must beRight.like {
-        case o => o must beSome(referer)
+                     SchemaKey(
+                       "com.snowplowanalytics.snowplow",
+                       "referer_parser",
+                       "jsonschema",
+                       SchemaVer.Full(2, 0, 0)
+                     ),
+                     true
+                   )
+                   .toEither
+                   .leftMap(_.head)
+               )
+          e <- c.enrichment[IO]
+          res = e.extractRefererDetails(new URI(refererUri), PageHost)
+        } yield res).value
+          .map(_ must beRight.like { case o =>
+            o must beSome(referer)
+          })
+          .unsafeRunSync()
       }
-    }
 
   def e2 =
     (for {
-      c <- EitherT.fromEither[Id](
+      c <- EitherT.fromEither[IO](
              RefererParserEnrichment
                .parse(
                  json"""{
@@ -117,21 +124,20 @@ class RefererParserEnrichmentSpec extends Specification with DataTables {
                .toEither
                .leftMap(_.head)
            )
-      e <- c.enrichment[Id]
+      e <- c.enrichment[IO]
       res = e.extractRefererDetails(
               new URI(
                 "http://www.google.com/search?q=%0Agateway%09oracle%09cards%09denise%09linn&hl=en&client=safari"
               ),
               PageHost
             )
-    } yield res).value must beRight.like {
-      case o =>
-        o must beSome(
-          SearchReferer(
-            Medium.Search,
-            "Google",
-            Some("gateway    oracle    cards    denise    linn")
-          )
+    } yield res).value.map(_ must beRight.like { case o =>
+      o must beSome(
+        SearchReferer(
+          Medium.Search,
+          "Google",
+          Some("gateway    oracle    cards    denise    linn")
         )
-    }
+      )
+    })
 }

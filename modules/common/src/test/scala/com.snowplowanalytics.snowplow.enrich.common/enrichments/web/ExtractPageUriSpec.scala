@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2022 Snowplow Analytics Ltd. All rights reserved.
+ * Copyright (c) 2012-2023 Snowplow Analytics Ltd. All rights reserved.
  *
  * This program is licensed to you under the Apache License Version 2.0,
  * and you may not use this file except in compliance with the Apache License Version 2.0.
@@ -42,9 +42,9 @@ class ExtractPageUriSpec extends Specification with DataTables {
       "collector didn't record the referer (rare)" !! None ! originalUri.some ! originalURI.some |
       "collector and tracker URIs differ - use tracker" !! originalUri.some ! customUri.some ! customURI.some |> {
 
-      (_, fromReferer, fromTracker, expected) =>
-        PageEnrichments.extractPageUri(fromReferer, fromTracker) must beRight(expected)
-    }
+        (_, fromReferer, fromTracker, expected) =>
+          PageEnrichments.extractPageUri(fromReferer, fromTracker) must beRight(expected)
+      }
 
   // Truncate
   val truncatedUri = originalUri.take(originalUri.length - 5)

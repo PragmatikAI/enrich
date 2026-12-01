@@ -13,14 +13,19 @@
 
 package com.snowplowanalytics.snowplow.enrich.nsq.test
 
+import scala.concurrent.duration._
+
 import org.slf4j.LoggerFactory
 
 import cats.implicits._
 
-import cats.effect.{Resource, Sync, Async, ContextShift, Blocker}
+import cats.effect.{Async, Resource, Sync}
 
-import org.http4s.client.{JavaNetClientBuilder, Client => Http4sClient}
-import org.http4s.{Request ,Method, Uri}
+import fs2.io.net.{Network => Fs2Network}
+
+import org.http4s.ember.client.EmberClientBuilder
+import org.http4s.client.{Client => Http4sClient}
+import org.http4s.{Method, Request, Uri}
 
 import org.testcontainers.containers.{BindMode, GenericContainer => JGenericContainer, Network}
 import org.testcontainers.containers.wait.strategy.Wait
@@ -31,6 +36,9 @@ import com.dimafeng.testcontainers.{FixedHostPortGenericContainer, GenericContai
 import com.snowplowanalytics.snowplow.enrich.nsq.generated.BuildInfo
 
 object Containers {
+
+  //TODO Tests fail with the latest 1.3.0 version!
+  private val nsqVersion = "v1.2.1"
 
   case class NetworkInfo(
     networkAlias: String,
@@ -58,60 +66,69 @@ object Containers {
    * integration tests and NSQ messages sent to first nsqd instance will be replicated
    * to second nsqd instance with nsq_to_nsq tool.
    */
-  def createContainers[F[_]: Async: ContextShift](blocker: Blocker): Resource[F, NetworkTopology] =
+  def createContainers[F[_]: Async: Fs2Network]: Resource[F, NetworkTopology] =
     for {
       network <- network()
       topology = NetworkTopology(
-        lookup1 = NetworkInfo(networkAlias = "nsqlookupd", broadcastAddress = "nsqlookupd", httpPort = 4161, tcpPort = 4160),
-        lookup2 = NetworkInfo(networkAlias = "nsqlookupd2", broadcastAddress = "nsqlookupd2", httpPort = 4261, tcpPort = 4260),
-        nsqd1 = NetworkInfo(networkAlias = "nsqd", broadcastAddress = "nsqd", httpPort = 4151, tcpPort = 4150),
-        nsqd2 = NetworkInfo(networkAlias = "nsqd2", broadcastAddress = "127.0.0.1", httpPort = 4251, tcpPort = 4250),
-        sourceTopic = "RawEvents",
-        goodDestTopic = "EnrichedEvents",
-        badDestTopic = "BadEnrichedEvents"
-      )
+                   lookup1 = NetworkInfo(networkAlias = "nsqlookupd", broadcastAddress = "nsqlookupd", httpPort = 4161, tcpPort = 4160),
+                   lookup2 = NetworkInfo(networkAlias = "nsqlookupd2", broadcastAddress = "nsqlookupd2", httpPort = 4261, tcpPort = 4260),
+                   nsqd1 = NetworkInfo(networkAlias = "nsqd", broadcastAddress = "nsqd", httpPort = 4151, tcpPort = 4150),
+                   nsqd2 = NetworkInfo(networkAlias = "nsqd2", broadcastAddress = "127.0.0.1", httpPort = 4251, tcpPort = 4250),
+                   sourceTopic = "RawEvents",
+                   goodDestTopic = "EnrichedEvents",
+                   badDestTopic = "BadEnrichedEvents"
+                 )
       _ <- nsqlookupd(network, topology.lookup1)
       _ <- nsqlookupd(network, topology.lookup2)
       _ <- nsqd(
-          network,
-          topology.nsqd1,
-          lookupAddress = s"${topology.lookup1.networkAlias}:${topology.lookup1.tcpPort}"
-        )
+             network,
+             topology.nsqd1,
+             lookupAddress = s"${topology.lookup1.networkAlias}:${topology.lookup1.tcpPort}"
+           )
       _ <- nsqd(
-          network,
-          topology.nsqd2,
-          lookupAddress = s"${topology.lookup2.networkAlias}:${topology.lookup2.tcpPort}"
-        )
-      _ <- Resource.eval(createTopics[F](blocker, topology))
+             network,
+             topology.nsqd2,
+             lookupAddress = s"${topology.lookup2.networkAlias}:${topology.lookup2.tcpPort}"
+           )
+      _ <- Resource.eval(createTopics[F](topology))
       _ <- nsqToNsq(
-          network,
-          sourceAddress = s"${topology.nsqd1.networkAlias}:${topology.nsqd1.tcpPort}",
-          destinationAddress = s"${topology.nsqd2.networkAlias}:${topology.nsqd2.tcpPort}",
-          sourceTopic = topology.goodDestTopic,
-          destinationTopic = topology.goodDestTopic
-        )
+             network,
+             sourceAddress = s"${topology.nsqd1.networkAlias}:${topology.nsqd1.tcpPort}",
+             destinationAddress = s"${topology.nsqd2.networkAlias}:${topology.nsqd2.tcpPort}",
+             sourceTopic = topology.goodDestTopic,
+             destinationTopic = topology.goodDestTopic
+           )
       _ <- nsqToNsq(
-          network,
-          sourceAddress = s"${topology.nsqd1.networkAlias}:${topology.nsqd1.tcpPort}",
-          destinationAddress = s"${topology.nsqd2.networkAlias}:${topology.nsqd2.tcpPort}",
-          sourceTopic = topology.badDestTopic,
-          destinationTopic = topology.badDestTopic
-        )
+             network,
+             sourceAddress = s"${topology.nsqd1.networkAlias}:${topology.nsqd1.tcpPort}",
+             destinationAddress = s"${topology.nsqd2.networkAlias}:${topology.nsqd2.tcpPort}",
+             sourceTopic = topology.badDestTopic,
+             destinationTopic = topology.badDestTopic
+           )
       _ <- enrich(network, topology)
     } yield topology
 
-  private def createTopics[F[_] : Async : ContextShift](blocker: Blocker, topology: NetworkTopology): F[Unit] = {
-    val client = JavaNetClientBuilder[F](blocker).create
-    for {
-      _ <- createTopic(client, topology.sourceTopic, 4151)
-      _ <- createTopic(client, topology.goodDestTopic, 4151)
-      _ <- createTopic(client, topology.badDestTopic, 4151)
-      _ <- createTopic(client, topology.goodDestTopic, 4251)
-      _ <- createTopic(client, topology.badDestTopic, 4251)
-    } yield ()
-  }
+  private def createTopics[F[_]: Async: Fs2Network](topology: NetworkTopology): F[Unit] =
+    EmberClientBuilder
+      .default[F]
+      .withTimeout(30.seconds)
+      .withIdleConnectionTime(60.seconds)
+      .build
+      .use { client =>
+        for {
+          _ <- createTopic(client, topology.sourceTopic, 4151)
+          _ <- createTopic(client, topology.goodDestTopic, 4151)
+          _ <- createTopic(client, topology.badDestTopic, 4151)
+          _ <- createTopic(client, topology.goodDestTopic, 4251)
+          _ <- createTopic(client, topology.badDestTopic, 4251)
+        } yield ()
+      }
 
-  private def createTopic[F[_] : Async : ContextShift](client: Http4sClient[F], topic: String, port: Int): F[Unit] = {
+  private def createTopic[F[_]: Async](
+    client: Http4sClient[F],
+    topic: String,
+    port: Int
+  ): F[Unit] = {
     val request = Request[F](
       method = Method.POST,
       Uri.unsafeFromString(s"http://127.0.0.1:$port/topic/create?topic=$topic")
@@ -124,38 +141,35 @@ object Containers {
       Sync[F].delay {
         Network.newNetwork()
       }
-    )(
-      n => Sync[F].delay(n.close())
-    )
+    )(n => Sync[F].delay(n.close()))
 
   private def nsqlookupd[F[_]: Sync](
     network: Network,
     networkInfo: NetworkInfo
   ): Resource[F, JGenericContainer[_]] =
-    Resource.make (
+    Resource.make(
       Sync[F].delay {
         val container = FixedHostPortGenericContainer(
-          imageName = "nsqio/nsq:latest",
+          imageName = s"nsqio/nsq:$nsqVersion",
           command = Seq(
             "/nsqlookupd",
             s"--broadcast-address=${networkInfo.broadcastAddress}",
             s"--http-address=0.0.0.0:${networkInfo.httpPort}",
-            s"--tcp-address=0.0.0.0:${networkInfo.tcpPort}",
+            s"--tcp-address=0.0.0.0:${networkInfo.tcpPort}"
           ),
           exposedPorts = List(networkInfo.httpPort, networkInfo.tcpPort),
-          exposedContainerPort = networkInfo.httpPort,
-          exposedHostPort = networkInfo.httpPort
+          portBindings = Seq(
+            (networkInfo.httpPort, networkInfo.httpPort),
+            (networkInfo.tcpPort, networkInfo.tcpPort)
+          )
         )
-        container.container.withFixedExposedPort(networkInfo.tcpPort, networkInfo.tcpPort)
         container.container.withNetwork(network)
         container.container.withNetworkAliases(networkInfo.networkAlias)
         startContainerWithLogs(container.container, "nsqlookupd")
       }
-    )(
-      e => Sync[F].delay(e.stop())
-    )
+    )(e => Sync[F].delay(e.stop()))
 
-  private def nsqd[F[_] : Sync](
+  private def nsqd[F[_]: Sync](
     network: Network,
     networkInfo: NetworkInfo,
     lookupAddress: String
@@ -163,7 +177,7 @@ object Containers {
     Resource.make(
       Sync[F].delay {
         val container = FixedHostPortGenericContainer(
-          imageName = "nsqio/nsq:latest",
+          imageName = s"nsqio/nsq:$nsqVersion",
           command = Seq(
             "/nsqd",
             s"--broadcast-address=${networkInfo.broadcastAddress}",
@@ -174,19 +188,18 @@ object Containers {
             s"--lookupd-tcp-address=$lookupAddress"
           ),
           exposedPorts = List(networkInfo.httpPort, networkInfo.tcpPort),
-          exposedContainerPort = networkInfo.httpPort,
-          exposedHostPort = networkInfo.httpPort
+          portBindings = Seq(
+            (networkInfo.httpPort, networkInfo.httpPort),
+            (networkInfo.tcpPort, networkInfo.tcpPort)
+          )
         )
-        container.container.withFixedExposedPort(networkInfo.tcpPort, networkInfo.tcpPort)
         container.container.withNetwork(network)
         container.container.withNetworkAliases(networkInfo.networkAlias)
         startContainerWithLogs(container.container, "nsqd")
       }
-    )(
-      e => Sync[F].delay(e.stop())
-    )
+    )(e => Sync[F].delay(e.stop()))
 
-  private def nsqToNsq[F[_] : Sync](
+  private def nsqToNsq[F[_]: Sync](
     network: Network,
     sourceAddress: String,
     sourceTopic: String,
@@ -196,30 +209,28 @@ object Containers {
     Resource.make(
       Sync[F].delay {
         val container = GenericContainer(
-          dockerImage = "nsqio/nsq:latest",
+          dockerImage = s"nsqio/nsq:$nsqVersion",
           command = Seq(
             "/nsq_to_nsq",
             s"--nsqd-tcp-address=$sourceAddress",
             s"--topic=$sourceTopic",
             s"--destination-nsqd-tcp-address=$destinationAddress",
-            s"--destination-topic=$destinationTopic",
-          ),
+            s"--destination-topic=$destinationTopic"
+          )
         )
         container.container.withNetwork(network)
         startContainerWithLogs(container.container, "nsq_to_nsq")
       }
-    )(
-      e => Sync[F].delay(e.stop())
-    )
+    )(e => Sync[F].delay(e.stop()))
 
-  private def enrich[F[_] : Sync](
+  private def enrich[F[_]: Sync](
     network: Network,
     topology: NetworkTopology
   ): Resource[F, JGenericContainer[_]] =
     Resource.make(
       Sync[F].delay {
         val container = GenericContainer(
-          dockerImage = s"snowplow/snowplow-enrich-nsq:${BuildInfo.version}-distroless",
+          dockerImage = s"snowplow/opensnowcat-enrich-nsq:${BuildInfo.version}-distroless",
           env = Map(
             "JDK_JAVA_OPTIONS" -> "-Dorg.slf4j.simpleLogger.defaultLogLevel=info",
             "INPUT_TOPIC" -> topology.sourceTopic,
@@ -260,9 +271,7 @@ object Containers {
         container.container.withNetwork(network)
         startContainerWithLogs(container.container, "enrich")
       }
-    )(
-      e => Sync[F].delay(e.stop())
-    )
+    )(e => Sync[F].delay(e.stop()))
 
   private def startContainerWithLogs(
     container: JGenericContainer[_],

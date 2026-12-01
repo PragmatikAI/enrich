@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2022 Snowplow Analytics Ltd. All rights reserved.
+ * Copyright (c) 2012-2023 Snowplow Analytics Ltd. All rights reserved.
  *
  * This program is licensed to you under the Apache License Version 2.0,
  * and you may not use this file except in compliance with the Apache License Version 2.0.
@@ -12,10 +12,12 @@
  */
 package com.snowplowanalytics.snowplow.enrich.common.enrichments
 
+import scala.concurrent.ExecutionContext
+
 import cats.Monad
 import cats.data.{EitherT, NonEmptyList, ValidatedNel}
 
-import cats.effect.Clock
+import cats.effect.kernel.{Async, Clock}
 import cats.implicits._
 
 import io.circe._
@@ -27,14 +29,9 @@ import com.snowplowanalytics.iglu.core.circe.implicits._
 import com.snowplowanalytics.iglu.client.IgluCirceClient
 import com.snowplowanalytics.iglu.client.resolver.registries.RegistryLookup
 
-import com.snowplowanalytics.forex.CreateForex
-import com.snowplowanalytics.maxmind.iplookups.CreateIpLookups
-import com.snowplowanalytics.refererparser.CreateParser
-import com.snowplowanalytics.weather.providers.openweather.CreateOWM
-
 import com.snowplowanalytics.snowplow.enrich.common.enrichments.registry.EnrichmentConf._
 
-import com.snowplowanalytics.snowplow.enrich.common.utils.{BlockerF, CirceUtils, ShiftExecution}
+import com.snowplowanalytics.snowplow.enrich.common.utils.{CirceUtils, HttpClient, ShiftExecution}
 import com.snowplowanalytics.snowplow.enrich.common.enrichments.registry._
 import com.snowplowanalytics.snowplow.enrich.common.enrichments.registry.apirequest.ApiRequestEnrichment
 import com.snowplowanalytics.snowplow.enrich.common.enrichments.registry.pii.PiiPseudonymizerEnrichment
@@ -105,24 +102,28 @@ object EnrichmentRegistry {
     } yield configs).toValidated
 
   // todo: ValidatedNel?
-  def build[
-    F[_]: Monad: CreateForex: CreateIabClient: CreateIpLookups: CreateOWM: CreateParser: CreateUaParserEnrichment: sqlquery.CreateSqlQueryEnrichment: apirequest.CreateApiRequestEnrichment
-  ](
+  def build[F[_]: Async](
     confs: List[EnrichmentConf],
-    blocker: BlockerF[F],
-    shifter: ShiftExecution[F]
+    blockingEC: ExecutionContext,
+    shifter: ShiftExecution[F],
+    httpClient: HttpClient[F]
   ): EitherT[F, String, EnrichmentRegistry[F]] =
     confs.foldLeft(EitherT.pure[F, String](EnrichmentRegistry[F]())) { (er, e) =>
       e match {
+        case c: ExtraApiRequestConf =>
+          for {
+            enrichment <- EitherT.right(c.enrichment[F](httpClient))
+            registry <- er
+          } yield registry.copy(extraApiRequest = enrichment.some)
         case c: ApiRequestConf =>
           for {
-            enrichment <- EitherT.right(c.enrichment[F])
+            enrichment <- EitherT.right(c.enrichment[F](httpClient))
             registry <- er
           } yield registry.copy(apiRequest = enrichment.some)
         case c: PiiPseudonymizerConf => er.map(_.copy(piiPseudonymizer = c.enrichment.some))
         case c: SqlQueryConf =>
           for {
-            enrichment <- EitherT.right(c.enrichment[F](blocker, shifter))
+            enrichment <- EitherT.right(c.enrichment[F](shifter))
             registry <- er
           } yield registry.copy(sqlQuery = enrichment.some)
         case c: AnonIpConf => er.map(_.copy(anonIp = c.enrichment.some))
@@ -142,7 +143,7 @@ object EnrichmentRegistry {
           } yield registry.copy(iab = enrichment.some)
         case c: IpLookupsConf =>
           for {
-            enrichment <- EitherT.right(c.enrichment[F](blocker))
+            enrichment <- EitherT.right(c.enrichment[F](blockingEC))
             registry <- er
           } yield registry.copy(ipLookups = enrichment.some)
         case c: JavascriptScriptConf => er.map(_.copy(javascriptScript = c.enrichment.some))
@@ -220,6 +221,10 @@ object EnrichmentRegistry {
             WeatherEnrichment.parse(enrichmentConfig, schemaKey).map(_.some)
           case "api_request_enrichment_config" =>
             ApiRequestEnrichment.parse(enrichmentConfig, schemaKey).map(_.some)
+          case "extra_api_request_enrichment_config" =>
+            ApiRequestEnrichment.parse(enrichmentConfig, schemaKey).map { enr =>
+              ExtraApiRequestConf(enr).some
+            }
           case "sql_query_enrichment_config" =>
             SqlQueryEnrichment.parse(enrichmentConfig, schemaKey).map(_.some)
           case "pii_enrichment_config" =>
@@ -235,6 +240,7 @@ object EnrichmentRegistry {
 /** A registry to hold all of our enrichments. */
 final case class EnrichmentRegistry[F[_]](
   apiRequest: Option[ApiRequestEnrichment[F]] = None,
+  extraApiRequest: Option[ApiRequestEnrichment[F]] = None,
   piiPseudonymizer: Option[PiiPseudonymizerEnrichment] = None,
   sqlQuery: Option[SqlQueryEnrichment[F]] = None,
   anonIp: Option[AnonIpEnrichment] = None,

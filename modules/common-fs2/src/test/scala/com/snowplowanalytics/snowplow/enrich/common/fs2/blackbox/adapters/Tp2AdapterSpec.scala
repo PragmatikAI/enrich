@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2022 Snowplow Analytics Ltd. All rights reserved.
+ * Copyright (c) 2022-2023 Snowplow Analytics Ltd. All rights reserved.
  *
  * This program is licensed to you under the Apache License Version 2.0,
  * and you may not use this file except in compliance with the Apache License Version 2.0.
@@ -14,20 +14,19 @@ package com.snowplowanalytics.snowplow.enrich.common.fs2.blackbox.adapters
 
 import org.specs2.mutable.Specification
 
-import cats.effect.testing.specs2.CatsIO
+import cats.effect.testing.specs2.CatsEffect
 
 import cats.effect.IO
 
 import cats.implicits._
 
 import com.snowplowanalytics.snowplow.enrich.common.fs2.Enrich
-
+import com.snowplowanalytics.snowplow.enrich.common.fs2.SpecHelpers
 import com.snowplowanalytics.snowplow.enrich.common.fs2.EnrichSpec
 import com.snowplowanalytics.snowplow.enrich.common.fs2.test.TestEnvironment
 import com.snowplowanalytics.snowplow.enrich.common.fs2.blackbox.BlackBoxTesting
-import com.snowplowanalytics.snowplow.enrich.common.fs2.SpecHelpers.createIgluClient
 
-class Tp2AdapterSpec extends Specification with CatsIO {
+class Tp2AdapterSpec extends Specification with CatsEffect {
   "enrichWith" should {
     "enrich with Tp2Adapter" in {
       val input = BlackBoxTesting.buildCollectorPayload(
@@ -35,8 +34,8 @@ class Tp2AdapterSpec extends Specification with CatsIO {
         body = Tp2AdapterSpec.body.some,
         contentType = "application/json".some
       )
-      implicit val c = TestEnvironment.http4sClient
-      createIgluClient(List(TestEnvironment.embeddedRegistry)).flatMap { igluClient =>
+      SpecHelpers.createIgluClient(List(TestEnvironment.embeddedRegistry)).flatMap { igluClient =>
+        implicit val rl = SpecHelpers.registryLookup
         Enrich
           .enrichWith(
             TestEnvironment.enrichmentReg.pure[IO],

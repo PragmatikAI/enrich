@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2022 Snowplow Analytics Ltd. All rights reserved.
+ * Copyright (c) 2012-2023 Snowplow Analytics Ltd. All rights reserved.
  *
  * This program is licensed to you under the Apache License Version 2.0,
  * and you may not use this file except in compliance with the Apache License Version 2.0.
@@ -10,9 +10,7 @@
  * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the Apache License Version 2.0 for the specific language governing permissions and limitations there under.
  */
-package com.snowplowanalytics.snowplow.enrich.common
-package adapters
-package registry
+package com.snowplowanalytics.snowplow.enrich.common.adapters.registry
 
 import cats.Monad
 import cats.data.{NonEmptyList, Validated}
@@ -21,11 +19,6 @@ import cats.syntax.validated._
 
 import cats.effect.Clock
 
-import com.snowplowanalytics.iglu.client.IgluCirceClient
-import com.snowplowanalytics.iglu.client.resolver.registries.RegistryLookup
-import com.snowplowanalytics.iglu.core.{SchemaKey, SchemaVer}
-import com.snowplowanalytics.snowplow.badrows._
-
 import io.circe._
 import io.circe.literal._
 
@@ -33,9 +26,17 @@ import org.joda.time.DateTime
 import org.specs2.Specification
 import org.specs2.matcher.{DataTables, ValidatedMatchers}
 
-import loaders._
-import SpecHelpers._
-import utils.HttpClient
+import com.snowplowanalytics.iglu.client.IgluCirceClient
+import com.snowplowanalytics.iglu.client.resolver.registries.RegistryLookup
+
+import com.snowplowanalytics.iglu.core.{SchemaKey, SchemaVer}
+
+import com.snowplowanalytics.snowplow.badrows._
+
+import com.snowplowanalytics.snowplow.enrich.common.adapters.RawEvent
+import com.snowplowanalytics.snowplow.enrich.common.loaders.CollectorPayload
+
+import com.snowplowanalytics.snowplow.enrich.common.SpecHelpers._
 
 class AdapterSpec extends Specification with DataTables with ValidatedMatchers {
   def is = s2"""
@@ -54,7 +55,7 @@ class AdapterSpec extends Specification with DataTables with ValidatedMatchers {
   // TODO: add test for buildFormatter()
 
   object BaseAdapter extends Adapter {
-    override def toRawEvents[F[_]: Monad: RegistryLookup: Clock: HttpClient](payload: CollectorPayload, client: IgluCirceClient[F]) = {
+    override def toRawEvents[F[_]: Monad: RegistryLookup: Clock](payload: CollectorPayload, client: IgluCirceClient[F]) = {
       val _ = client
       Monad[F].pure(
         FailureDetails.AdapterFailure
@@ -153,8 +154,8 @@ class AdapterSpec extends Specification with DataTables with ValidatedMatchers {
           SchemaMap,
           "no schema associated with the provided type parameter"
         ) |> { (_, et, expected) =>
-      BaseAdapter.lookupSchema(et, SchemaMap) must beLeft(expected)
-    }
+        BaseAdapter.lookupSchema(et, SchemaMap) must beLeft(expected)
+      }
 
   def e6 = {
     val expected = FailureDetails.AdapterFailure.SchemaMapping(
@@ -232,27 +233,27 @@ class AdapterSpec extends Specification with DataTables with ValidatedMatchers {
     "SPEC NAME" || "JSON" | "EXPECTED OUTPUT" |
       "Change one value" !! json"""{"ts":1415709559}""" ! json"""{ "ts": "2014-11-11T12:39:19.000Z" }""" |
       "Change multiple values" !! json"""{"ts":1415709559,"ts":1415700000}""" !
-        json"""{ "ts": "2014-11-11T12:39:19.000Z", "ts": "2014-11-11T10:00:00.000Z"}""" |
+      json"""{ "ts": "2014-11-11T12:39:19.000Z", "ts": "2014-11-11T10:00:00.000Z"}""" |
       "Change nested values" !! json"""{"ts":1415709559,"nested":{"ts":1415700000}}""" !
-        json"""{ "ts": "2014-11-11T12:39:19.000Z", "nested": {"ts": "2014-11-11T10:00:00.000Z" }}""" |
+      json"""{ "ts": "2014-11-11T12:39:19.000Z", "nested": {"ts": "2014-11-11T10:00:00.000Z" }}""" |
       "Change nested string values" !! json"""{"ts":1415709559,"nested":{"ts":"1415700000"}}""" !
-        json"""{ "ts": "2014-11-11T12:39:19.000Z", "nested": { "ts": "2014-11-11T10:00:00.000Z" }}""" |
+      json"""{ "ts": "2014-11-11T12:39:19.000Z", "nested": { "ts": "2014-11-11T10:00:00.000Z" }}""" |
       "JStrings should also be changed" !! json"""{"ts":"1415709559"}""" !
-        json"""{ "ts" : "2014-11-11T12:39:19.000Z" }""" |> { (_, json, expected) =>
-      BaseAdapter.cleanupJsonEventValues(json, None, List("ts")) mustEqual expected
-    }
+      json"""{ "ts" : "2014-11-11T12:39:19.000Z" }""" |> { (_, json, expected) =>
+        BaseAdapter.cleanupJsonEventValues(json, None, List("ts")) mustEqual expected
+      }
 
   def e10 =
     "SPEC NAME" || "JSON" | "EXPECTED OUTPUT" |
       "Remove 'event'->'type'" !! json"""{"an_event":"type"}""" ! json"""{}""" |
       "Not remove existing values" !! json"""{"abc":1415709559, "an_event":"type", "cba":"type"}""" !
-        json"""{ "abc": 1415709559, "cba": "type" }""" |
+      json"""{ "abc": 1415709559, "cba": "type" }""" |
       "Works with ts value subs" !! json"""{"ts":1415709559, "an_event":"type", "abc":"type"}""" !
-        json"""{ "ts": "2014-11-11T12:39:19.000Z", "abc": "type" }""" |
+      json"""{ "ts": "2014-11-11T12:39:19.000Z", "abc": "type" }""" |
       "Removes nested values" !! json"""{"abc":"abc","nested":{"an_event":"type"}}""" !
-        json"""{ "abc": "abc", "nested": {}}""" |> { (_, json, expected) =>
-      BaseAdapter.cleanupJsonEventValues(json, ("an_event", "type").some, List("ts")) mustEqual
-        expected
-    }
+      json"""{ "abc": "abc", "nested": {}}""" |> { (_, json, expected) =>
+        BaseAdapter.cleanupJsonEventValues(json, ("an_event", "type").some, List("ts")) mustEqual
+          expected
+      }
 
 }

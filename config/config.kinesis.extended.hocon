@@ -4,7 +4,7 @@
     "type": "Kinesis"
 
     # Optional. Name of the application which the KCL daemon should assume
-    "appName": "snowplow-enrich-kinesis"
+    "appName": "opensnowcat-enrich-kinesis"
 
     # Name of the Kinesis stream to read from
     "streamName": "collector-payloads"
@@ -65,6 +65,19 @@
     # Optional, endpoint url configuration to override aws cloudwatch endpoint for metrics
     # Can be used to specify local endpoint when using localstack
     # "cloudwatchCustomEndpoint": "http://localhost:4566"
+
+    # Optional, controls the KCL 2.x/3.x compatibility mode, used while migrating from
+    # enrich-kinesis built with kinesis-client 2.x to this version (built with kinesis-client 3.x).
+    # Must be COMPATIBLE_WITH_2X_PHASE1, COMPATIBLE_WITH_2X or 3X.
+    # COMPATIBLE_WITH_2X_PHASE1: keeps the exact same behaviour and lease-balancing algorithm as
+    #   kinesis-client 2.x. Deploy every worker with this setting first: the migration does not
+    #   start yet, so it is safe to roll out gradually or roll back.
+    # COMPATIBLE_WITH_2X: once every worker runs COMPATIBLE_WITH_2X_PHASE1, switch to this value to
+    #   start the actual migration to the KCL 3.x lease-balancing algorithm.
+    # 3X: full KCL 3.x mode. KCL switches to this automatically once the migration above has
+    #   completed on every worker, so it should not normally need to be set explicitly.
+    # See https://docs.aws.amazon.com/streams/latest/dev/kcl-migration-from-2-3.html
+    "clientVersionConfig": "COMPATIBLE_WITH_2X_PHASE1"
   }
 
   "output": {
@@ -297,7 +310,7 @@
     "method": POST
 
     # URI of the collector receiving the heartbeat event
-    "collectorUri": collector-g.snowplowanalytics.com
+    "collectorUri": sp.snowcatcloud.com
 
     # Port of the collector receiving the heartbeat event
     "collectorPort": 443
@@ -360,5 +373,14 @@
       "organizationId": "c5f3a09f-75f8-4309-bec5-fea560f78455"
       "pipelineId": "75a13583-5c99-40e3-81fc-541084dfc784"
     }
+
+    # Whether to use an alternative output format  (either "FlattenedJson" or "EventbridgeJson")
+    # - FlattenedJson: encodes the output as JSON, where unstruct_event, contexts and derived_contexts are flattened
+    # - EventbridgeJson: encodes the output as JSON with extra details, intended exclusively to use with eventbridge module.
+    # - BigQueryJson: encodes the output as JSON with the expected time format supported by BigQuery.
+    # - SkinnyJson: encodes just the payload and collector inside a JSON object
+    # "customOutputFormat": {
+    #   "type": "FlattenedJson"
+    # }
   }
 }

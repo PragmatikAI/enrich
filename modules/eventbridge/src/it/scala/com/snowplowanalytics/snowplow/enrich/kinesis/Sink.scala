@@ -1,0 +1,294 @@
+/*
+ * Copyright (c) 2022-2022 Snowplow Analytics Ltd. All rights reserved.
+ *
+ * This program is licensed to you under the Apache License Version 2.0,
+ * and you may not use this file except in compliance with the Apache License Version 2.0.
+ * You may obtain a copy of the Apache License Version 2.0 at http://www.apache.org/licenses/LICENSE-2.0.
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the Apache License Version 2.0 is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the Apache License Version 2.0 for the specific language governing permissions and limitations there under.
+ */
+package com.snowplowanalytics.snowplow.enrich.kinesis
+
+import java.nio.charset.StandardCharsets
+import java.util.UUID
+
+import scala.jdk.CollectionConverters._
+
+import cats.implicits._
+import cats.{Monoid, Parallel}
+
+import cats.effect.{Resource, Sync}
+import cats.effect.kernel.{Async, Ref}
+
+import org.typelevel.log4cats.Logger
+import org.typelevel.log4cats.slf4j.Slf4jLogger
+
+import retry.syntax.all._
+import retry.RetryPolicy
+
+import software.amazon.awssdk.core.SdkBytes
+import software.amazon.awssdk.regions.Region
+import software.amazon.awssdk.services.kinesis.KinesisClient
+import software.amazon.awssdk.services.kinesis.model._
+
+import com.snowplowanalytics.snowplow.enrich.common.fs2.{AttributedByteSink, AttributedData, ByteSink}
+import com.snowplowanalytics.snowplow.enrich.common.fs2.config.io.Output
+import com.snowplowanalytics.snowplow.enrich.common.fs2.io.Retries
+
+object Sink {
+
+  private implicit def unsafeLogger[F[_]: Sync]: Logger[F] =
+    Slf4jLogger.getLogger[F]
+
+  def init[F[_]: Async: Parallel](
+    output: Output
+  ): Resource[F, ByteSink[F]] =
+    for {
+      sink <- initAttributed(output)
+    } yield (records: List[Array[Byte]]) => sink(records.map(AttributedData(_, UUID.randomUUID().toString, Map.empty)))
+
+  def initAttributed[F[_]: Async: Parallel](
+    output: Output
+  ): Resource[F, AttributedByteSink[F]] =
+    output match {
+      case o: Output.Kinesis =>
+        o.region.orElse(getRuntimeRegion) match {
+          case Some(region) =>
+            for {
+              producer <- mkProducer(o, region)
+            } yield (records: List[AttributedData[Array[Byte]]]) => writeToKinesis(o, producer, toKinesisRecords(records))
+          case None =>
+            Resource.eval(Sync[F].raiseError(new RuntimeException(s"Region not found in the config and in the runtime")))
+        }
+      case o =>
+        Resource.eval(Sync[F].raiseError(new IllegalArgumentException(s"Output $o is not Kinesis")))
+    }
+
+  private def mkProducer[F[_]: Sync](
+    config: Output.Kinesis,
+    region: String
+  ): Resource[F, KinesisClient] =
+    Resource
+      .fromAutoCloseable(Sync[F].delay {
+        val builder = KinesisClient
+          .builder()
+          .region(Region.of(region))
+        config.customEndpoint
+          .map(builder.endpointOverride)
+          .getOrElse(builder)
+          .build()
+      })
+      .evalTap(kinesis => streamExists(kinesis, config.streamName))
+
+  private def streamExists[F[_]: Sync](kinesis: KinesisClient, stream: String): F[Unit] =
+    for {
+      described <- Sync[F].delay(kinesis.describeStream(DescribeStreamRequest.builder().streamName(stream).build()))
+      status = described.streamDescription.streamStatus.toString
+      exists <- status match {
+                  case "ACTIVE" | "UPDATING" =>
+                    Sync[F].unit
+                  case _ =>
+                    Sync[F].raiseError[Unit](new IllegalArgumentException(s"Stream $stream doesn't exist or can't be accessed"))
+                }
+    } yield exists
+
+  private def writeToKinesis[F[_]: Async: Parallel](
+    config: Output.Kinesis,
+    kinesis: KinesisClient,
+    records: List[PutRecordsRequestEntry]
+  ): F[Unit] = {
+    val policyForErrors = Retries.fullJitter[F](config.backoffPolicy)
+    val policyForThrottling = Retries.fibonacci[F](config.throttledBackoffPolicy)
+
+    def runAndCaptureFailures(ref: Ref[F, List[PutRecordsRequestEntry]]): F[List[PutRecordsRequestEntry]] =
+      for {
+        records <- ref.get
+        failures <- group(records, config.recordLimit, config.byteLimit, getRecordSize)
+                      .parTraverse(g => tryWriteToKinesis(config, kinesis, g, policyForErrors))
+        flattened = failures.flatten
+        _ <- ref.set(flattened)
+      } yield flattened
+
+    for {
+      ref <- Ref.of(records)
+      failures <- runAndCaptureFailures(ref)
+                    .retryingOnFailures(
+                      policy = policyForThrottling,
+                      wasSuccessful = l => Sync[F].pure(l.isEmpty),
+                      onFailure = { case (result, retryDetails) =>
+                        val msg = failureMessageForThrottling(result, config.streamName)
+                        Logger[F].warn(s"$msg (${retryDetails.retriesSoFar} retries from cats-retry)")
+                      }
+                    )
+      _ <- if (failures.isEmpty) Sync[F].unit
+           else Sync[F].raiseError(new RuntimeException(failureMessageForThrottling(failures, config.streamName)))
+    } yield ()
+  }
+
+  /**
+   *  This function takes a list of records and splits it into several lists,
+   *  where each list is as big as possible with respecting the record limit and
+   *  the size limit.
+   */
+  private[kinesis] def group[A](
+    records: List[A],
+    recordLimit: Int,
+    sizeLimit: Int,
+    getRecordSize: A => Int
+  ): List[List[A]] = {
+    case class Batch(
+      size: Int,
+      count: Int,
+      records: List[A]
+    )
+
+    records
+      .foldLeft(List.empty[Batch]) { case (acc, record) =>
+        val recordSize = getRecordSize(record)
+        acc match {
+          case head :: tail =>
+            if (head.count + 1 > recordLimit || head.size + recordSize > sizeLimit)
+              List(Batch(recordSize, 1, List(record))) ++ List(head) ++ tail
+            else
+              List(Batch(head.size + recordSize, head.count + 1, record :: head.records)) ++ tail
+          case Nil =>
+            List(Batch(recordSize, 1, List(record)))
+        }
+      }
+      .map(_.records)
+  }
+
+  private def getRecordSize(record: PutRecordsRequestEntry) =
+    record.data().asByteArray().length + record.partitionKey().getBytes(StandardCharsets.UTF_8).length
+
+  /**
+   * Try writing a batch, and returns a list of the failures to be retried:
+   *
+   *  If we are not throttled by kinesis, then the list is empty.
+   *  If we are throttled by kinesis, the list contains throttled records and records that gave internal errors.
+   *  If there is an exception, or if all records give internal errors, then we retry using the policy.
+   */
+  private def tryWriteToKinesis[F[_]: Async](
+    config: Output.Kinesis,
+    kinesis: KinesisClient,
+    records: List[PutRecordsRequestEntry],
+    retryPolicy: RetryPolicy[F]
+  ): F[Vector[PutRecordsRequestEntry]] =
+    Logger[F].debug(s"Writing ${records.size} records to ${config.streamName}") *>
+      Async[F]
+        .blocking(putRecords(kinesis, config.streamName, records))
+        .map(TryBatchResult.build(records, _))
+        .retryingOnFailuresAndAllErrors(
+          policy = retryPolicy,
+          wasSuccessful = r => Sync[F].pure(!r.shouldRetrySameBatch),
+          onFailure = { case (result, retryDetails) =>
+            val msg = failureMessageForInternalErrors(records, config.streamName, result)
+            Logger[F].error(s"$msg (${retryDetails.retriesSoFar} retries from cats-retry)")
+          },
+          onError = (exception, retryDetails) =>
+            Logger[F]
+              .error(exception)(
+                s"Writing ${records.size} records to ${config.streamName} errored (${retryDetails.retriesSoFar} retries from cats-retry)"
+              )
+        )
+        .flatMap { result =>
+          if (result.shouldRetrySameBatch)
+            Sync[F].raiseError(new RuntimeException(failureMessageForInternalErrors(records, config.streamName, result)))
+          else
+            result.nextBatchAttempt.pure[F]
+        }
+
+  private def toKinesisRecords(records: List[AttributedData[Array[Byte]]]): List[PutRecordsRequestEntry] =
+    records.map { r =>
+      PutRecordsRequestEntry
+        .builder()
+        .partitionKey(r.partitionKey)
+        .data(SdkBytes.fromByteArray(r.data))
+        .build()
+    }
+
+  /**
+   * The result of trying to write a batch to kinesis
+   *  @param nextBatchAttempt Records to re-package into another batch, either because of throttling or an internal error
+   *  @param hadSuccess Whether one or more records in the batch were written successfully
+   *  @param wasThrottled Whether at least one of retries is because of throttling
+   *  @param exampleInternalError A message to help with logging
+   */
+  private case class TryBatchResult(
+    nextBatchAttempt: Vector[PutRecordsRequestEntry],
+    hadSuccess: Boolean,
+    wasThrottled: Boolean,
+    exampleInternalError: Option[String]
+  ) {
+    // Only retry the exact same again if no record was successfully inserted, and all the errors
+    // were not throughput exceeded exceptions
+    def shouldRetrySameBatch: Boolean =
+      !hadSuccess && !wasThrottled
+  }
+
+  private object TryBatchResult {
+
+    implicit private def tryBatchResultMonoid: Monoid[TryBatchResult] =
+      new Monoid[TryBatchResult] {
+        override val empty: TryBatchResult = TryBatchResult(Vector.empty, false, false, None)
+        override def combine(x: TryBatchResult, y: TryBatchResult): TryBatchResult =
+          TryBatchResult(
+            x.nextBatchAttempt ++ y.nextBatchAttempt,
+            x.hadSuccess || y.hadSuccess,
+            x.wasThrottled || y.wasThrottled,
+            x.exampleInternalError.orElse(y.exampleInternalError)
+          )
+      }
+
+    def build(records: List[PutRecordsRequestEntry], prr: PutRecordsResponse): TryBatchResult =
+      if (prr.failedRecordCount().toInt =!= 0)
+        records
+          .zip(prr.records().asScala)
+          .foldMap { case (orig, recordResult) =>
+            Option(recordResult.errorCode()) match {
+              case None =>
+                TryBatchResult(Vector.empty, true, false, None)
+              case Some("ProvisionedThroughputExceededException") =>
+                TryBatchResult(Vector(orig), false, true, None)
+              case Some(_) =>
+                TryBatchResult(Vector(orig), false, false, Option(recordResult.errorMessage()))
+            }
+          }
+      else
+        TryBatchResult(Vector.empty, true, false, None)
+  }
+
+  private def putRecords(
+    kinesis: KinesisClient,
+    streamName: String,
+    records: List[PutRecordsRequestEntry]
+  ): PutRecordsResponse = {
+    val putRecordsRequest = PutRecordsRequest
+      .builder()
+      .streamName(streamName)
+      .records(records.asJava)
+      .build()
+    kinesis.putRecords(putRecordsRequest)
+  }
+
+  private def failureMessageForInternalErrors(
+    records: List[PutRecordsRequestEntry],
+    streamName: String,
+    result: TryBatchResult
+  ): String = {
+    val exampleMessage = result.exampleInternalError.getOrElse("none")
+    s"Writing ${records.size} records to $streamName errored with internal failures. Example error message [$exampleMessage]"
+  }
+
+  private def failureMessageForThrottling(
+    records: List[PutRecordsRequestEntry],
+    streamName: String
+  ): String =
+    s"Exceeded Kinesis provisioned throughput: ${records.size} records failed writing to $streamName."
+
+  private def getRuntimeRegion: Option[String] =
+    Option(System.getenv("AWS_REGION")).orElse(Option(System.getenv("AWS_DEFAULT_REGION")))
+}

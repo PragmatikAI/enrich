@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2012-2022 Snowplow Analytics Ltd. All rights reserved.
+ * Copyright (c) 2012-2023 Snowplow Analytics Ltd. All rights reserved.
  *
  * This program is licensed to you under the Apache License Version 2.0,
  * and you may not use this file except in compliance with the Apache License Version 2.0.
@@ -14,8 +14,16 @@ package com.snowplowanalytics.snowplow.enrich.common.enrichments.registry
 
 import java.net.URI
 
-import cats.Id
+import org.specs2.matcher.DataTables
+import org.specs2.mutable.Specification
+
 import cats.data.EitherT
+import cats.implicits._
+
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
+
+import cats.effect.testing.specs2.CatsEffect
 
 import io.circe.literal._
 
@@ -23,10 +31,7 @@ import com.snowplowanalytics.iglu.core.{SchemaKey, SchemaVer, SelfDescribingData
 
 import com.snowplowanalytics.snowplow.enrich.common.enrichments.registry.EnrichmentConf.UaParserConf
 
-import org.specs2.matcher.DataTables
-import org.specs2.mutable.Specification
-
-class UaParserEnrichmentSpec extends Specification with DataTables {
+class UaParserEnrichmentSpec extends Specification with DataTables with CatsEffect {
 
   val mobileSafariUserAgent =
     "Mozilla/5.0 (iPhone; CPU iPhone OS 5_1_1 like Mac OS X) AppleWebKit/534.46 (KHTML, like Gecko) Version/5.1 Mobile/9B206 Safari/7534.48.3"
@@ -76,14 +81,16 @@ class UaParserEnrichmentSpec extends Specification with DataTables {
     "report initialization error" in {
       "Custom Rules" | "Input UserAgent" | "Parsed UserAgent" |
         Some(badRulefile) !! mobileSafariUserAgent !! "Failed to initialize ua parser" |> { (rules, input, errorPrefix) =>
-        (for {
-          c <- EitherT.rightT[Id, String](UaParserConf(schemaKey, rules))
-          e <- c.enrichment[Id]
-          res = e.extractUserAgent(input)
-        } yield res).value must beLeft.like {
-          case a => a must startWith(errorPrefix)
+          (for {
+            c <- EitherT.rightT[IO, String](UaParserConf(schemaKey, rules))
+            e <- c.enrichment[IO]
+            res = e.extractUserAgent(input)
+          } yield res).value
+            .map(_ must beLeft.like { case a =>
+              a must startWith(errorPrefix)
+            })
+            .unsafeRunSync()
         }
-      }
     }
 
     "parse useragent according to configured rules" in {
@@ -91,13 +98,12 @@ class UaParserEnrichmentSpec extends Specification with DataTables {
         None !! mobileSafariUserAgent !! mobileSafariJson |
         None !! safariUserAgent !! safariJson |
         Some(customRules) !! mobileSafariUserAgent !! testAgentJson |> { (rules, input, expected) =>
-        val json = for {
-          c <- EitherT.rightT[Id, String](UaParserConf(schemaKey, rules))
-          e <- c.enrichment[Id].leftMap(_.toString)
-          res <- EitherT.fromEither[Id](e.extractUserAgent(input)).leftMap(_.toString)
-        } yield res
-        json.value must beRight(expected)
-      }
+          (for {
+            c <- EitherT.rightT[IO, String](UaParserConf(schemaKey, rules))
+            e <- c.enrichment[IO]
+            res <- EitherT(e.extractUserAgent(input).map(_.leftMap(_.toString())))
+          } yield res).value.map(_ must beRight(expected)).unsafeRunSync()
+        }
     }
   }
 }

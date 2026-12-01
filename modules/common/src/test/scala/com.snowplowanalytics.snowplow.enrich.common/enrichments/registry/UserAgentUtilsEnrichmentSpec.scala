@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2012-2022 Snowplow Analytics Ltd. All rights reserved.
+ * Copyright (c) 2012-2023 Snowplow Analytics Ltd. All rights reserved.
  *
  * This program is licensed to you under the Apache License Version 2.0,
  * and you may not use this file except in compliance with the Apache License Version 2.0.
@@ -12,9 +12,10 @@
  */
 package com.snowplowanalytics.snowplow.enrich.common.enrichments.registry
 
-import com.snowplowanalytics.iglu.core.{SchemaKey, SchemaVer}
 import org.specs2.matcher.DataTables
 import org.specs2.mutable.Specification
+
+import com.snowplowanalytics.iglu.core.{SchemaKey, SchemaVer}
 
 class UserAgentUtilsEnrichmentSpec extends Specification with DataTables {
   val schemaKey = SchemaKey("vendor", "name", "format", SchemaVer.Full(1, 0, 0))
@@ -29,34 +30,34 @@ class UserAgentUtilsEnrichmentSpec extends Specification with DataTables {
           "11.0"
         ) ! "Browser" ! "TRIDENT" ! (("Windows 7", "Windows", "Microsoft Corporation")) ! "Computer" ! false | {
 
-        (
-          _,
-          input,
-          browserName,
-          browserFamily,
-          browserVersion,
-          browserType,
-          browserRenderEngine,
-          osFields,
-          deviceType,
-          deviceIsMobile
-        ) =>
-          val expected = ClientAttributes(
+          (
+            _,
+            input,
             browserName,
             browserFamily,
             browserVersion,
             browserType,
             browserRenderEngine,
-            osFields._1,
-            osFields._2,
-            osFields._3,
+            osFields,
             deviceType,
             deviceIsMobile
-          )
-          UserAgentUtilsEnrichment(schemaKey).extractClientAttributes(input) must beRight(
-            expected
-          )
-      }
+          ) =>
+            val expected = ClientAttributes(
+              browserName,
+              browserFamily,
+              browserVersion,
+              browserType,
+              browserRenderEngine,
+              osFields._1,
+              osFields._2,
+              osFields._3,
+              deviceType,
+              deviceIsMobile
+            )
+            UserAgentUtilsEnrichment(schemaKey).extractClientAttributes(input) must beRight(
+              expected
+            )
+        }
     }
   }
 }

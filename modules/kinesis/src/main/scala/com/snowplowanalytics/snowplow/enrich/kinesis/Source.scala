@@ -17,7 +17,8 @@ import java.net.{InetAddress, URI}
 
 import cats.implicits._
 
-import cats.effect.{Blocker, ConcurrentEffect, ContextShift, Resource, Sync, Timer}
+import cats.effect.{Resource, Sync}
+import cats.effect.kernel.Async
 
 import fs2.Stream
 
@@ -30,7 +31,8 @@ import eu.timepit.refined.numeric._
 
 import software.amazon.awssdk.regions.Region
 import software.amazon.kinesis.common.{ConfigsBuilder, InitialPositionInStream, InitialPositionInStreamExtended}
-import software.amazon.kinesis.coordinator.Scheduler
+import software.amazon.kinesis.processor.SingleStreamTracker
+import software.amazon.kinesis.coordinator.{CoordinatorConfig, Scheduler}
 import software.amazon.kinesis.metrics.MetricsLevel
 import software.amazon.kinesis.processor.ShardRecordProcessorFactory
 import software.amazon.kinesis.retrieval.polling.PollingConfig
@@ -44,8 +46,7 @@ import com.snowplowanalytics.snowplow.enrich.common.fs2.config.io.Input.Kinesis.
 
 object Source {
 
-  def init[F[_]: ConcurrentEffect: ContextShift: Timer](
-    blocker: Blocker,
+  def init[F[_]: Async](
     input: Input,
     monitoring: Monitoring
   ): Stream[F, CommittableRecord] =
@@ -53,7 +54,7 @@ object Source {
       case k: Input.Kinesis =>
         k.region.orElse(getRuntimeRegion) match {
           case Some(region) =>
-            kinesis(blocker, k, region, monitoring)
+            kinesis(k, region, monitoring)
           case None =>
             Stream.raiseError[F](new RuntimeException(s"Region not found in the config and in the runtime"))
         }
@@ -61,8 +62,7 @@ object Source {
         Stream.raiseError[F](new IllegalArgumentException(s"Input $i is not Kinesis"))
     }
 
-  def kinesis[F[_]: ConcurrentEffect: ContextShift: Sync: Timer](
-    blocker: Blocker,
+  def kinesis[F[_]: Async](
     kinesisConfig: Input.Kinesis,
     region: String,
     monitoring: Monitoring
@@ -90,7 +90,7 @@ object Source {
         dynamoClient <- mkDynamoDbClient[F](region, kinesisConfig.dynamodbCustomEndpoint)
         cloudWatchClient <- mkCloudWatchClient[F](region, kinesisConfig.cloudwatchCustomEndpoint)
         kinesis <- Resource.pure[F, Kinesis[F]](
-                     Kinesis.create(blocker, scheduler(kinesisClient, dynamoClient, cloudWatchClient, kinesisConfig, monitoring, _))
+                     Kinesis.create(scheduler(kinesisClient, dynamoClient, cloudWatchClient, kinesisConfig, monitoring, _))
                    )
       } yield (consumerSettings, kinesis)
 
@@ -110,16 +110,6 @@ object Source {
     Sync[F].delay(UUID.randomUUID()).map { uuid =>
       val hostname = InetAddress.getLocalHost().getCanonicalHostName()
 
-      val configsBuilder =
-        new ConfigsBuilder(kinesisConfig.streamName,
-                           kinesisConfig.appName,
-                           kinesisClient,
-                           dynamoDbClient,
-                           cloudWatchClient,
-                           s"$hostname:$uuid",
-                           recordProcessorFactory
-        )
-
       val initPositionExtended = kinesisConfig.initialPosition match {
         case InitPosition.Latest =>
           InitialPositionInStreamExtended.newInitialPosition(InitialPositionInStream.LATEST)
@@ -129,9 +119,18 @@ object Source {
           InitialPositionInStreamExtended.newInitialPositionAtTimestamp(Date.from(timestamp))
       }
 
+      val configsBuilder =
+        new ConfigsBuilder(new SingleStreamTracker(kinesisConfig.streamName, initPositionExtended),
+                           kinesisConfig.appName,
+                           kinesisClient,
+                           dynamoDbClient,
+                           cloudWatchClient,
+                           s"$hostname:$uuid",
+                           recordProcessorFactory
+        )
+
       val retrievalConfig =
         configsBuilder.retrievalConfig
-          .initialPositionInStreamExtended(initPositionExtended)
           .retrievalSpecificConfig {
             kinesisConfig.retrievalMode match {
               case Input.Kinesis.Retrieval.FanOut =>
@@ -145,9 +144,21 @@ object Source {
         if (monitoring.metrics.cloudwatch) MetricsLevel.DETAILED else MetricsLevel.NONE
       }
 
+      val coordinatorConfig = configsBuilder.coordinatorConfig
+        .clientVersionConfig {
+          kinesisConfig.clientVersionConfig match {
+            case Input.Kinesis.ClientVersionConfig.CompatibleWith2xPhase1 =>
+              CoordinatorConfig.ClientVersionConfig.CLIENT_VERSION_CONFIG_COMPATIBLE_WITH_2X_PHASE1
+            case Input.Kinesis.ClientVersionConfig.CompatibleWith2x =>
+              CoordinatorConfig.ClientVersionConfig.CLIENT_VERSION_CONFIG_COMPATIBLE_WITH_2X
+            case Input.Kinesis.ClientVersionConfig.Kcl3x =>
+              CoordinatorConfig.ClientVersionConfig.CLIENT_VERSION_CONFIG_3X
+          }
+        }
+
       new Scheduler(
         configsBuilder.checkpointConfig,
-        configsBuilder.coordinatorConfig,
+        coordinatorConfig,
         configsBuilder.leaseManagementConfig,
         configsBuilder.lifecycleConfig,
         metricsConfig,

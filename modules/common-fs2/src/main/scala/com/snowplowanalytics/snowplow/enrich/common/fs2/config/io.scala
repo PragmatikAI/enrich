@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2022 Snowplow Analytics Ltd. All rights reserved.
+ * Copyright (c) 2020-2023 Snowplow Analytics Ltd. All rights reserved.
  *
  * This program is licensed to you under the Apache License Version 2.0,
  * and you may not use this file except in compliance with the Apache License Version 2.0.
@@ -12,21 +12,21 @@
  */
 package com.snowplowanalytics.snowplow.enrich.common.fs2.config
 
-import java.nio.file.{InvalidPathException, Path, Paths}
+import java.nio.file.{InvalidPathException, Path => JavaPath, Paths}
 import java.time.Instant
 import java.net.URI
 import java.util.UUID
 
 import cats.syntax.either._
-import cats.data.NonEmptyList
 
 import scala.concurrent.duration.{Duration, FiniteDuration}
-
-import _root_.io.circe.{Decoder, DecodingFailure, Encoder}
+import _root_.io.circe.{Codec, Decoder, DecodingFailure, Encoder}
 import _root_.io.circe.generic.extras.semiauto._
 import _root_.io.circe.config.syntax._
 
 import org.http4s.{ParseFailure, Uri}
+
+import fs2.io.file.{Path => Fs2Path}
 
 import com.snowplowanalytics.snowplow.enrich.common.EtlPipeline.{FeatureFlags => CommonFeatureFlags}
 import com.snowplowanalytics.snowplow.enrich.common.adapters._
@@ -37,11 +37,18 @@ object io {
 
   import ConfigFile.finiteDurationEncoder
 
-  implicit val javaPathDecoder: Decoder[Path] =
+  implicit val javaPathDecoder: Decoder[JavaPath] =
     Decoder[String].emap { s =>
       Either.catchOnly[InvalidPathException](Paths.get(s)).leftMap(_.getMessage)
     }
-  implicit val javaPathEncoder: Encoder[Path] =
+  implicit val javaPathEncoder: Encoder[JavaPath] =
+    Encoder[String].contramap(_.toString)
+
+  implicit val fs2PathDecoder: Decoder[Fs2Path] =
+    Decoder[String].emap { s =>
+      Either.catchNonFatal(Fs2Path(s)).leftMap(_.getMessage)
+    }
+  implicit val fs2PathEncoder: Encoder[Fs2Path] =
     Encoder[String].contramap(_.toString)
 
   implicit val javaUriDecoder: Decoder[URI] =
@@ -74,31 +81,6 @@ object io {
 
   sealed trait RetryCheckpointing {
     val checkpointBackoff: BackoffPolicy
-  }
-
-  case class RabbitMQNode(
-    host: String,
-    port: Int
-  )
-  object RabbitMQNode {
-    implicit val rabbitMQNodeDecoder: Decoder[RabbitMQNode] = deriveConfiguredDecoder[RabbitMQNode]
-    implicit val rabbitMQNodeEncoder: Encoder[RabbitMQNode] = deriveConfiguredEncoder[RabbitMQNode]
-  }
-
-  case class RabbitMQConfig(
-    nodes: NonEmptyList[RabbitMQNode],
-    username: String,
-    password: String,
-    virtualHost: String,
-    connectionTimeout: Int,
-    ssl: Boolean,
-    internalQueueSize: Int,
-    requestedHeartbeat: Int,
-    automaticRecovery: Boolean
-  )
-  object RabbitMQConfig {
-    implicit val rabbitMQConfigDecoder: Decoder[RabbitMQConfig] = deriveConfiguredDecoder[RabbitMQConfig]
-    implicit val rabbitMQConfigEncoder: Encoder[RabbitMQConfig] = deriveConfiguredEncoder[RabbitMQConfig]
   }
 
   sealed trait Input
@@ -137,7 +119,7 @@ object io {
             throw new IllegalArgumentException(s"Subscription format $subscription invalid")
         }
     }
-    case class FileSystem(dir: Path) extends Input
+    case class FileSystem(dir: Fs2Path) extends Input
     case class Kinesis private (
       appName: String,
       streamName: String,
@@ -148,13 +130,8 @@ object io {
       checkpointBackoff: BackoffPolicy,
       customEndpoint: Option[URI],
       dynamodbCustomEndpoint: Option[URI],
-      cloudwatchCustomEndpoint: Option[URI]
-    ) extends Input
-        with RetryCheckpointing
-    case class RabbitMQ(
-      cluster: RabbitMQConfig,
-      queue: String,
-      checkpointBackoff: BackoffPolicy
+      cloudwatchCustomEndpoint: Option[URI],
+      clientVersionConfig: Kinesis.ClientVersionConfig
     ) extends Input
         with RetryCheckpointing
 
@@ -218,6 +195,38 @@ object io {
         implicit val retrievalEncoder: Encoder[Retrieval] = deriveConfiguredEncoder[Retrieval]
       }
 
+      // Controls the KCL 2.x/3.x compatibility mode used while migrating the lease/checkpoint table.
+      // See https://docs.aws.amazon.com/streams/latest/dev/kcl-migration-from-2-3.html
+      sealed trait ClientVersionConfig
+      object ClientVersionConfig {
+        // Deploy every worker with this setting first. The application keeps behaving exactly like
+        // KCL 2.x (same lease-balancing algorithm) and the migration to KCL 3.x does not start yet.
+        case object CompatibleWith2xPhase1 extends ClientVersionConfig
+        // Once every worker is running with CompatibleWith2xPhase1, switch to this setting to kick off
+        // the actual migration to the KCL 3.x lease-balancing algorithm.
+        case object CompatibleWith2x extends ClientVersionConfig
+        // Full KCL 3.x mode. KCL automatically switches to this once the migration above has completed,
+        // so it should not normally need to be set explicitly.
+        case object Kcl3x extends ClientVersionConfig
+
+        implicit val clientVersionConfigDecoder: Decoder[ClientVersionConfig] =
+          Decoder.decodeString.emap { raw =>
+            raw.toUpperCase match {
+              case "COMPATIBLE_WITH_2X_PHASE1" => CompatibleWith2xPhase1.asRight
+              case "COMPATIBLE_WITH_2X" => CompatibleWith2x.asRight
+              case "3X" => Kcl3x.asRight
+              case _ =>
+                s"clientVersionConfig $raw is not supported. Possible types are COMPATIBLE_WITH_2X_PHASE1, COMPATIBLE_WITH_2X and 3X".asLeft
+            }
+          }
+        implicit val clientVersionConfigEncoder: Encoder[ClientVersionConfig] =
+          Encoder.encodeString.contramap {
+            case CompatibleWith2xPhase1 => "COMPATIBLE_WITH_2X_PHASE1"
+            case CompatibleWith2x => "COMPATIBLE_WITH_2X"
+            case Kcl3x => "3X"
+          }
+      }
+
       implicit val kinesisDecoder: Decoder[Kinesis] = deriveConfiguredDecoder[Kinesis]
       implicit val kinesisEncoder: Encoder[Kinesis] = deriveConfiguredEncoder[Kinesis]
     }
@@ -255,7 +264,8 @@ object io {
   case class Outputs(
     good: Output,
     pii: Option[Output],
-    bad: Output
+    bad: Output,
+    mapping: Option[Map[String, String]] = None
   )
   object Outputs {
     implicit val outputsDecoder: Decoder[Outputs] = deriveConfiguredDecoder[Outputs]
@@ -271,7 +281,8 @@ object io {
       bootstrapServers: String,
       partitionKey: String,
       headers: Set[String],
-      producerConf: Map[String, String]
+      producerConf: Map[String, String],
+      mapping: Option[Map[String, String]]
     ) extends Output
 
     case class Nsq private (
@@ -299,7 +310,7 @@ object io {
             throw new IllegalArgumentException(s"Topic format $topic invalid")
         }
     }
-    case class FileSystem(file: Path, maxBytes: Option[Long]) extends Output
+    case class FileSystem(file: JavaPath, maxBytes: Option[Long]) extends Output
     case class Kinesis(
       streamName: String,
       region: Option[String],
@@ -310,17 +321,22 @@ object io {
       byteLimit: Int,
       customEndpoint: Option[URI]
     ) extends Output
-    case class RabbitMQ(
-      cluster: RabbitMQConfig,
-      exchange: String,
-      routingKey: String,
-      backoffPolicy: BackoffPolicy
+
+    case class Eventbridge(
+      eventBusName: String,
+      eventBusSource: String,
+      region: Option[String],
+      backoffPolicy: BackoffPolicy,
+      throttledBackoffPolicy: BackoffPolicy,
+      recordLimit: Int,
+      byteLimit: Int,
+      customEndpoint: Option[URI]
     ) extends Output
 
     implicit val outputDecoder: Decoder[Output] =
       deriveConfiguredDecoder[Output]
         .emap {
-          case Kafka(topicName, bootstrapServers, _, _, _) if topicName.isEmpty ^ bootstrapServers.isEmpty =>
+          case Kafka(topicName, bootstrapServers, _, _, _, _) if topicName.isEmpty ^ bootstrapServers.isEmpty =>
             "Both topicName and bootstrapServers have to be set".asLeft
           case s @ PubSub(top, _, _, _, _, _) if top.nonEmpty =>
             top.split("/").toList match {
@@ -334,7 +350,7 @@ object io {
           case other => other.asRight
         }
         .emap {
-          case Kafka(_, _, pk, _, _) if pk.nonEmpty && !ParsedConfigs.isValidPartitionKey(pk) =>
+          case Kafka(_, _, pk, _, _, _) if pk.nonEmpty && !ParsedConfigs.isValidPartitionKey(pk) =>
             s"Kafka partition key [$pk] is invalid".asLeft
           case ka: Kafka if ka.headers.nonEmpty =>
             val invalidAttrs = ParsedConfigs.filterInvalidAttributes(ka.headers)
@@ -348,6 +364,8 @@ object io {
             "PubSub max batch bytes cannot be less than 0".asLeft
           case k: Kinesis if k.recordLimit > putRecordsMaxRecords =>
             s"recordLimit can't be > $putRecordsMaxRecords".asLeft
+          case k: Eventbridge if k.eventBusName.isEmpty && k.region.nonEmpty =>
+            "eventBusName needs to be set".asLeft
           case other =>
             other.asRight
         }
@@ -487,7 +505,61 @@ object io {
       deriveConfiguredEncoder[Metadata]
   }
 
-  case class Experimental(metadata: Option[Metadata])
+  sealed trait CustomOutputFormat
+
+  object CustomOutputFormat {
+    final case object FlattenedJson extends CustomOutputFormat
+
+    final case object BigQueryJson extends CustomOutputFormat
+
+    final case class EventbridgeJson(payload: Boolean, collector: Boolean) extends CustomOutputFormat
+
+    final case object SkinnyJson extends CustomOutputFormat
+
+    case class CustomOutputFormatRaw(
+      `type`: String,
+      payload: Option[Boolean],
+      collector: Option[Boolean]
+    )
+
+    implicit val customOutputFormatRawDecoder: Decoder[CustomOutputFormatRaw] = deriveConfiguredDecoder[CustomOutputFormatRaw]
+
+    implicit val customOutputFormatDecoder: Decoder[CustomOutputFormat] =
+      Decoder.instance { cur =>
+        for {
+          rawParsed <- cur.as[CustomOutputFormatRaw].map(raw => raw.copy(`type` = raw.`type`))
+          customOutputFormat <- rawParsed match {
+                                  case CustomOutputFormatRaw(tpe, _, _) if tpe equalsIgnoreCase "FlattenedJson" =>
+                                    FlattenedJson.asRight
+
+                                  case CustomOutputFormatRaw(tpe, _, _) if tpe equalsIgnoreCase "BigQueryJson" =>
+                                    BigQueryJson.asRight
+
+                                  case CustomOutputFormatRaw(tpe, _, _) if tpe equalsIgnoreCase "SkinnyJson" =>
+                                    SkinnyJson.asRight
+
+                                  case CustomOutputFormatRaw(tpe, payloadOpt, collectorOtp) if tpe equalsIgnoreCase "EventbridgeJson" =>
+                                    EventbridgeJson(
+                                      payload = payloadOpt.getOrElse(false),
+                                      collector = collectorOtp.getOrElse(false)
+                                    ).asRight
+
+                                  case other =>
+                                    DecodingFailure(
+                                      s"Custom output format $other is not supported. Possible types are FlattenedJson, BigQueryJson, EventbridgeJson, or, SkinnyJson",
+                                      cur.history
+                                    ).asLeft
+                                }
+        } yield customOutputFormat
+      }
+
+    implicit val customOutputFormatEncoder: Encoder[CustomOutputFormat] = deriveConfiguredEncoder[CustomOutputFormat]
+  }
+
+  case class Experimental(
+    metadata: Option[Metadata],
+    customOutputFormat: Option[CustomOutputFormat]
+  )
   object Experimental {
     implicit val experimentalDecoder: Decoder[Experimental] =
       deriveConfiguredDecoder[Experimental]
@@ -522,6 +594,63 @@ object io {
       deriveConfiguredDecoder[GcpUserAgent]
     implicit val gcpUserAgentEncoder: Encoder[GcpUserAgent] =
       deriveConfiguredEncoder[GcpUserAgent]
+  }
+
+  case class BlobStorageClients(
+    gcs: Boolean,
+    s3: Boolean,
+    azureStorage: Option[BlobStorageClients.AzureStorage]
+  )
+  object BlobStorageClients {
+
+    case class AzureStorage(accounts: List[AzureStorage.Account])
+    object AzureStorage {
+
+      final case class Account(name: String, auth: Option[Account.Auth])
+      object Account {
+
+        sealed trait Auth
+        object Auth {
+          final case object DefaultCredentialsChain extends Auth
+          final case class SasToken(value: String) extends Auth
+        }
+      }
+    }
+
+    implicit val sasTokenDecoder: Codec[AzureStorage.Account.Auth.SasToken] =
+      deriveConfiguredCodec
+
+    implicit val accountAuthDecoder: Decoder[AzureStorage.Account.Auth] =
+      Decoder.instance { cursor =>
+        val typeCur = cursor.downField("type")
+        typeCur.as[String].map(_.toLowerCase) match {
+          case Right("default") =>
+            Right(AzureStorage.Account.Auth.DefaultCredentialsChain)
+          case Right("sas") =>
+            cursor.as[AzureStorage.Account.Auth.SasToken]
+          case Right(other) =>
+            Left(
+              DecodingFailure(s"Storage account authentication type '$other' is not supported yet. Supported types: 'default', 'sas'",
+                              typeCur.history
+              )
+            )
+          case Left(other) =>
+            Left(other)
+        }
+      }
+
+    implicit val accountAuthEncoder: Encoder[AzureStorage.Account.Auth] =
+      deriveConfiguredEncoder
+    implicit val storageAccountCodec: Codec[AzureStorage.Account] =
+      deriveConfiguredCodec
+    implicit val azureStorageDecoder: Decoder[AzureStorage] =
+      deriveConfiguredDecoder[AzureStorage]
+    implicit val azureStorageEncoder: Encoder[AzureStorage] =
+      deriveConfiguredEncoder[AzureStorage]
+    implicit val blobStorageClientDecoder: Decoder[BlobStorageClients] =
+      deriveConfiguredDecoder[BlobStorageClients]
+    implicit val blobStorageClientEncoder: Encoder[BlobStorageClients] =
+      deriveConfiguredEncoder[BlobStorageClients]
   }
 
   object AdaptersSchemasEncoderDecoders {

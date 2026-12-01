@@ -18,7 +18,7 @@ import scala.concurrent.duration._
 
 import cats.effect.IO
 
-import cats.effect.testing.specs2.CatsIO
+import cats.effect.testing.specs2.CatsEffect
 
 import org.http4s.Uri
 
@@ -26,10 +26,11 @@ import org.specs2.mutable.Specification
 
 import com.typesafe.config.ConfigFactory
 
+import com.snowplowanalytics.snowplow.enrich.common.fs2.config.io.BlobStorageClients
 import com.snowplowanalytics.snowplow.enrich.common.outputs.EnrichedEvent
 import com.snowplowanalytics.snowplow.enrich.common.SpecHelpers.adaptersSchemas
 
-class ParsedConfigsSpec extends Specification with CatsIO {
+class ParsedConfigsSpec extends Specification with CatsEffect {
   "validateConfig" should {
     "return accumulated invalid attributes in config file" in {
 
@@ -93,7 +94,7 @@ class ParsedConfigsSpec extends Specification with CatsIO {
           false,
           15.minutes,
           "POST",
-          "collector-g.snowplowanalytics.com",
+          "sp.snowcatcloud.com",
           443,
           true,
           Some("my_pipeline"),
@@ -111,15 +112,18 @@ class ParsedConfigsSpec extends Specification with CatsIO {
           io.Experimental(
             Some(
               io.Metadata(
-                Uri.uri("https://collector-g.snowplowanalytics.com"),
+                Uri.unsafeFromString("https://sp.snowcatcloud.com"),
                 5.minutes,
                 UUID.fromString("c5f3a09f-75f8-4309-bec5-fea560f78455"),
                 UUID.fromString("75a13583-5c99-40e3-81fc-541084dfc784")
               )
-            )
+            ),
+            None
           )
         ),
-        adaptersSchemas
+        adaptersSchemas,
+        BlobStorageClients(gcs = false, s3 = true, azureStorage = None),
+        maxJsonDepth = 40
       )
 
       ParsedConfigs.validateConfig[IO](configFile).value.map(result => result must beLeft)
@@ -162,7 +166,7 @@ class ParsedConfigsSpec extends Specification with CatsIO {
 
   "outputPartitionKey" should {
     "fetch partition key's value" in {
-      val output = io.Output.Kafka("good-topic", "localhost:9092", "app_id", Set(), Map.empty)
+      val output = io.Output.Kafka("good-topic", "localhost:9092", "app_id", Set(), Map.empty, None)
       val ee = new EnrichedEvent()
       ee.app_id = "test_outputPartitionKey"
 
@@ -196,12 +200,10 @@ class ParsedConfigsSpec extends Specification with CatsIO {
       val in = Base64Hocon(ConfigFactory.parseString(hocon))
 
       ParsedConfigs.parseHoconToJson[IO](Left(in)).value.map { result =>
-        result must beRight.like {
-          case json =>
-            json.asObject must beSome.like {
-              case jsonObj =>
-                jsonObj("abc").flatMap(_.asString) must beSome("xyz")
-            }
+        result must beRight.like { case json =>
+          json.asObject must beSome.like { case jsonObj =>
+            jsonObj("abc").flatMap(_.asString) must beSome("xyz")
+          }
         }
       }
     }

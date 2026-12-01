@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2022 Snowplow Analytics Ltd. All rights reserved.
+ * Copyright (c) 2020-2023 Snowplow Analytics Ltd. All rights reserved.
  *
  * This program is licensed to you under the Apache License Version 2.0,
  * and you may not use this file except in compliance with the Apache License Version 2.0.
@@ -18,8 +18,8 @@ import cats.Show
 import cats.data.EitherT
 import cats.implicits._
 
-import cats.effect.{Async, Blocker, Clock, ConcurrentEffect, ContextShift, ExitCase, Resource, Sync, Timer}
-import cats.effect.concurrent.{Ref, Semaphore}
+import cats.effect.kernel.{Async, Ref, Resource, Sync}
+import cats.effect.std.Semaphore
 
 import fs2.Stream
 
@@ -39,12 +39,12 @@ import com.snowplowanalytics.snowplow.enrich.common.adapters.registry.RemoteAdap
 import com.snowplowanalytics.snowplow.enrich.common.enrichments.EnrichmentRegistry
 import com.snowplowanalytics.snowplow.enrich.common.enrichments.registry.EnrichmentConf
 import com.snowplowanalytics.snowplow.enrich.common.outputs.EnrichedEvent
-import com.snowplowanalytics.snowplow.enrich.common.utils.{BlockerF, HttpClient, ShiftExecution}
-
+import com.snowplowanalytics.snowplow.enrich.common.utils.{HttpClient, ShiftExecution}
 import com.snowplowanalytics.snowplow.enrich.common.fs2.config.{ConfigFile, ParsedConfigs}
 import com.snowplowanalytics.snowplow.enrich.common.fs2.config.io.{
   Cloud,
   Concurrency,
+  CustomOutputFormat,
   FeatureFlags,
   RemoteAdapterConfigs,
   Telemetry => TelemetryConfig
@@ -71,7 +71,7 @@ import java.util.concurrent.TimeoutException
  * @param assetsState         a main entity from [[Assets]] stream, controlling when assets
  *                            have to be replaced with newer ones
  * @param httpClient          client used to perform HTTP requests
- * @param blocker             thread pool for blocking operations and enrichments themselves
+ * @param blockingEC          execution context for blocking operations and enrichments themselves
  * @param shifter             thread pool for blocking jdbc operations in the SqlEnrichment
  * @param source              stream of records containing the collector payloads
  * @param sinkGood            function that sinks enriched event
@@ -103,11 +103,10 @@ final case class Environment[F[_], A](
   semaphore: Semaphore[F],
   assetsState: Assets.State[F],
   httpClient: Http4sClient[F],
-  remoteAdapterHttpClient: Option[Http4sClient[F]],
-  blocker: Blocker,
+  blockingEC: ExecutionContext,
   shifter: ShiftExecution[F],
   source: Stream[F, A],
-  adapterRegistry: AdapterRegistry,
+  adapterRegistry: AdapterRegistry[F],
   sinkGood: AttributedByteSink[F],
   sinkPii: Option[AttributedByteSink[F]],
   sinkBad: ByteSink[F],
@@ -126,7 +125,8 @@ final case class Environment[F[_], A](
   streamsSettings: Environment.StreamsSettings,
   region: Option[String],
   cloud: Option[Cloud],
-  featureFlags: FeatureFlags
+  featureFlags: FeatureFlags,
+  customOutputFormat: Option[CustomOutputFormat]
 )
 
 object Environment {
@@ -135,41 +135,46 @@ object Environment {
     Slf4jLogger.getLogger[F]
 
   /** Registry with all allocated clients (MaxMind, IAB etc) and their original configs */
-  final case class Enrichments[F[_]: Clock](registry: EnrichmentRegistry[F], configs: List[EnrichmentConf]) {
+  final case class Enrichments[F[_]: Async](
+    registry: EnrichmentRegistry[F],
+    configs: List[EnrichmentConf],
+    httpClient: HttpClient[F]
+  ) {
 
     /** Initialize same enrichments, specified by configs (in case DB files updated) */
-    def reinitialize(blocker: BlockerF[F], shifter: ShiftExecution[F])(implicit A: Async[F], C: HttpClient[F]): F[Enrichments[F]] =
-      Enrichments.buildRegistry(configs, blocker, shifter).map(registry => Enrichments(registry, configs))
+    def reinitialize(blockingEC: ExecutionContext, shifter: ShiftExecution[F]): F[Enrichments[F]] =
+      Enrichments.buildRegistry(configs, blockingEC, shifter, httpClient).map(registry => Enrichments(registry, configs, httpClient))
   }
 
   object Enrichments {
-    def make[F[_]: Async: Clock: HttpClient](
+    def make[F[_]: Async](
       configs: List[EnrichmentConf],
-      blocker: BlockerF[F],
-      shifter: ShiftExecution[F]
+      blockingEC: ExecutionContext,
+      shifter: ShiftExecution[F],
+      httpClient: HttpClient[F]
     ): Resource[F, Ref[F, Enrichments[F]]] =
       Resource.eval {
         for {
-          registry <- buildRegistry[F](configs, blocker, shifter)
-          ref <- Ref.of(Enrichments[F](registry, configs))
+          registry <- buildRegistry[F](configs, blockingEC, shifter, httpClient)
+          ref <- Ref.of(Enrichments[F](registry, configs, httpClient))
         } yield ref
       }
 
-    def buildRegistry[F[_]: Async: HttpClient: Clock](
+    def buildRegistry[F[_]: Async](
       configs: List[EnrichmentConf],
-      blocker: BlockerF[F],
-      shifter: ShiftExecution[F]
+      blockingEC: ExecutionContext,
+      shifter: ShiftExecution[F],
+      httpClient: HttpClient[F]
     ) =
-      EnrichmentRegistry.build[F](configs, blocker, shifter).value.flatMap {
+      EnrichmentRegistry.build[F](configs, blockingEC, shifter, httpClient).value.flatMap {
         case Right(reg) => Async[F].pure(reg)
         case Left(error) => Async[F].raiseError[EnrichmentRegistry[F]](new RuntimeException(error))
       }
   }
 
   /** Initialize and allocate all necessary resources */
-  def make[F[_]: ConcurrentEffect: ContextShift: Clock: Timer, A](
-    blocker: Blocker,
-    ec: ExecutionContext,
+  def make[F[_]: Async, A](
+    blockingEC: ExecutionContext,
     parsedConfigs: ParsedConfigs,
     source: Stream[F, A],
     sinkGood: Resource[F, AttributedByteSink[F]],
@@ -191,31 +196,29 @@ object Environment {
       good <- sinkGood
       bad <- sinkBad
       pii <- sinkPii.sequence
-      http <- Clients.mkHttp(ec = ec)
-      clts <- clients.map(Clients.init(http, _))
-      igluClient <- IgluCirceClient.parseDefault[F](parsedConfigs.igluJson).resource
+      http4s <- Clients.mkHttp()
+      http = HttpClient.fromHttp4sClient(http4s)
+      clts <- clients.map(Clients.init(http4s, _))
+      igluClient <- IgluCirceClient.parseDefault[F](parsedConfigs.igluJson, parsedConfigs.configFile.maxJsonDepth).resource
+      implicit0(registryLookup: RegistryLookup[F]) <- Resource.pure(Http4sRegistryLookup(http4s))
       remoteAdaptersEnabled = file.remoteAdapters.configs.nonEmpty
-      metrics <- Resource.eval(Metrics.build[F](blocker, file.monitoring.metrics, remoteAdaptersEnabled))
-      metadata <- Resource.eval(metadataReporter[F](file, processor.artifact, http))
+      metrics <- Resource.eval(Metrics.build[F](file.monitoring.metrics, remoteAdaptersEnabled))
+      metadata <- Resource.eval(metadataReporter[F](file, processor.artifact, http4s))
       assets = parsedConfigs.enrichmentConfigs.flatMap(_.filesToCache)
-      (remoteAdaptersHttpClient, remoteAdapters) <- prepareRemoteAdapters[F](file.remoteAdapters, ec, metrics)
+      remoteAdapters <- prepareRemoteAdapters[F](file.remoteAdapters, metrics)
       adapterRegistry = new AdapterRegistry(remoteAdapters, file.adaptersSchemas)
       sem <- Resource.eval(Semaphore(1L))
-      assetsState <- Resource.eval(Assets.State.make[F](blocker, sem, clts, assets))
+      assetsState <- Resource.eval(Assets.State.make[F](sem, clts, assets))
       shifter <- ShiftExecution.ofSingleThread[F]
-      enrichments <- {
-        implicit val C: Http4sClient[F] = http
-        Enrichments.make[F](parsedConfigs.enrichmentConfigs, BlockerF.ofBlocker(blocker), shifter)
-      }
+      enrichments <- Enrichments.make[F](parsedConfigs.enrichmentConfigs, blockingEC, shifter, http)
     } yield Environment[F, A](
       igluClient,
-      Http4sRegistryLookup(http),
+      Http4sRegistryLookup(http4s),
       enrichments,
       sem,
       assetsState,
-      http,
-      remoteAdaptersHttpClient,
-      blocker,
+      http4s,
+      blockingEC,
       shifter,
       source,
       adapterRegistry,
@@ -237,7 +240,8 @@ object Environment {
       StreamsSettings(file.concurrency, maxRecordSize),
       getRegionFromConfig(file).orElse(getRegion),
       cloud,
-      featureFlags
+      featureFlags,
+      file.experimental.flatMap(_.customOutputFormat)
     )
   }
 
@@ -246,7 +250,7 @@ object Environment {
       case Some(dsn) =>
         Resource
           .makeCase(Sync[F].delay(Sentry.init(dsn.toString))) {
-            case (sentry, ExitCase.Error(e)) =>
+            case (sentry, Resource.ExitCase.Errored(e)) =>
               Sync[F].delay(sentry.sendException(e)) >>
                 Logger[F].info("Sentry report has been sent")
             case _ => Sync[F].unit
@@ -256,7 +260,7 @@ object Environment {
         Resource.pure[F, Option[SentryClient]](none[SentryClient])
     }
 
-  private def metadataReporter[F[_]: ConcurrentEffect: ContextShift: Timer](
+  private def metadataReporter[F[_]: Async](
     config: ConfigFile,
     appName: String,
     httpClient: Http4sClient[F]
@@ -286,27 +290,24 @@ object Environment {
         None
     }
 
-  /**
-   * Sets up the Remote adapters for the ETL
-   * @param remoteAdaptersConfig List of configuration per remote adapter
-   * @return An Http4sClient with a mapping of vendor-version and the adapter assigned for it
-   */
-  def prepareRemoteAdapters[F[_]: ConcurrentEffect: Timer](
+  def prepareRemoteAdapters[F[_]: Async](
     remoteAdapters: RemoteAdapterConfigs,
-    ec: ExecutionContext,
     metrics: Metrics[F]
-  ): Resource[F, (Option[Http4sClient[F]], Map[(String, String), RemoteAdapter])] = {
-    val preparedRemoteAdapters =
-      remoteAdapters.configs.map { config =>
-        (config.vendor, config.version) -> RemoteAdapter(config.url, None, None)
-      }.toMap
-    if (preparedRemoteAdapters.nonEmpty)
-      Clients
-        .mkHttp(remoteAdapters.connectionTimeout, remoteAdapters.readTimeout, remoteAdapters.maxConnections, ec)
-        .map(enableRemoteAdapterMetrics(metrics))
-        .map(c => (c.some, preparedRemoteAdapters))
-    else Resource.pure[F, (Option[Http4sClient[F]], Map[(String, String), RemoteAdapter])]((None, preparedRemoteAdapters))
-  }
+  ): Resource[F, Map[(String, String), RemoteAdapter[F]]] =
+    remoteAdapters.configs match {
+      case adapters if adapters.nonEmpty =>
+        Clients
+          .mkHttp(remoteAdapters.readTimeout, remoteAdapters.maxConnections)
+          .map(enableRemoteAdapterMetrics(metrics))
+          .map { client =>
+            val http = HttpClient.fromHttp4sClient(client)
+            adapters.map { config =>
+              (config.vendor, config.version) -> RemoteAdapter[F](http, config.url)
+            }.toMap
+          }
+      case _ =>
+        Resource.pure[F, Map[(String, String), RemoteAdapter[F]]](Map.empty)
+    }
 
   def enableRemoteAdapterMetrics[F[_]: Sync](metrics: Metrics[F])(inner: Http4sClient[F]): Http4sClient[F] =
     Http4sClient { req =>

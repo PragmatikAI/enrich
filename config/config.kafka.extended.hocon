@@ -16,6 +16,17 @@
       "auto.offset.reset" : "earliest"
       "session.timeout.ms": "45000"
     }
+
+      # See specific Kafka producer recommendations for Warpstream
+      # https://docs.warpstream.com/warpstream/kafka/configure-kafka-client/tuning-for-performance#consumer-settings
+      # "consumerConf": {
+      #  "metadata.max.age.ms" : "60000"
+      #  "fetch.max.bytes" : "50242880"
+      #  "max.partition.fetch.bytes" : "50242880"
+      #  "metadata.recovery.strategy" : "rebootstrap"
+      #  "fetch.max.wait.ms" : "10000"
+      # }
+
   }
 
   "output": {
@@ -35,6 +46,21 @@
       "producerConf": {
         "acks": "all"
       }
+
+      # See specific Kafka producer recommendations for Warpstream
+      # https://docs.warpstream.com/warpstream/kafka/configure-kafka-client/tuning-for-performance#producer-settings
+      # "producerConf" {
+      #  "acks" : "all"
+      #  "enable.idempotence" : "false"
+      #  "max.in.flight.requests.per.connection" : "1000"
+      #  "linger.ms" : "100"
+      #  "metadata.max.age.ms" : "60000"
+      #  "batch.size" : "100000"
+      #  "buffer.memory" : "128000000"
+      #  "max.request.size" : "64000000"
+      #  "compression.type" : "lz4"
+      #  "metadata.recovery.strategy" : "rebootstrap"
+      # }
 
       # Optional. Enriched event field to use as Kafka partition key
       "partitionKey": "app_id"
@@ -59,6 +85,21 @@
       "producerConf": {
         "acks": "all"
       }
+     
+      # See specific Kafka producer recommendations for Warpstream
+      # https://docs.warpstream.com/warpstream/kafka/configure-kafka-client/tuning-for-performance#producer-settings
+      # "producerConf" {
+      #  "acks" : "all"
+      #  "enable.idempotence" : "false"
+      #  "max.in.flight.requests.per.connection" : "1000"
+      #  "linger.ms" : "100"
+      #  "metadata.max.age.ms" : "60000"
+      #  "batch.size" : "100000"
+      #  "buffer.memory" : "128000000"
+      #  "max.request.size" : "64000000"
+      #  "compression.type" : "lz4"
+      #  "metadata.recovery.strategy" : "rebootstrap"
+      # }
 
       # Optional. Enriched event field to use as Kafka partition key
       "partitionKey": "app_id"
@@ -83,6 +124,22 @@
       "producerConf": {
         "acks": "all"
       }
+
+      # See specific Kafka producer recommendations for Warpstream
+      # https://docs.warpstream.com/warpstream/kafka/configure-kafka-client/tuning-for-performance#producer-settings
+      # "producerConf" {
+      #  "acks" : "all"
+      #  "enable.idempotence" : "false"
+      #  "max.in.flight.requests.per.connection" : "1000"
+      #  "linger.ms" : "100"
+      #  "metadata.max.age.ms" : "60000"
+      #  "batch.size" : "100000"
+      #  "buffer.memory" : "128000000"
+      #  "max.request.size" : "64000000"
+      #  "compression.type" : "lz4"
+      #  "metadata.recovery.strategy" : "rebootstrap"
+      # }
+
     }
   }
 
@@ -172,7 +229,7 @@
     "method": POST
 
     # URI of the collector receiving the heartbeat event
-    "collectorUri": collector-g.snowplowanalytics.com
+    "collectorUri": sp.snowcatcloud.com
 
     # Port of the collector receiving the heartbeat event
     "collectorPort": 443
@@ -225,6 +282,30 @@
     "tryBase64Decoding": false
   }
 
+  # Optional. Configuration for blob storage clients used to download
+  # enrichment resources
+  "blobStorage": {
+    # Optional. Whether S3 client should be enabled.
+    "s3": true
+    # Optional. Whether GCS client should be enabled.
+    "gcs": true
+    # Optional. Azure blob storage client configuration.
+    # ABS client won't be enabled if it isn't given.
+    "azureStorage": {
+      "accounts": [
+        # Example public account with no auth
+        { "name": "storageAccount1"},
+
+        # Example private account using default auth chain -> https://learn.microsoft.com/en-us/java/api/com.azure.identity.defaultazurecredential?view=azure-java-stable
+        { "name": "storageAccount2", "auth": { "type": "default"} },
+
+        # Example private account using SAS token auth
+        { "name": "storageAccount3",  "auth": { "type": "sas", "value": "tokenValue"}}
+      ]
+    }
+  }
+  # Maximum depth of JSON objects when parsing self-describing JSONs
+  "maxJsonDepth": 40
   # Optional. Configuration for experimental/preview features
   "experimental": {
     # Whether to export metadata using a webhook URL.
@@ -235,5 +316,14 @@
       "organizationId": "c5f3a09f-75f8-4309-bec5-fea560f78455"
       "pipelineId": "75a13583-5c99-40e3-81fc-541084dfc784"
     }
+
+    # Whether to use an alternative output format  (either "FlattenedJson" or "EventbridgeJson")
+    # - FlattenedJson: encodes the output as JSON, where unstruct_event, contexts and derived_contexts are flattened
+    # - EventbridgeJson: encodes the output as JSON with extra details, intended exclusively to use with eventbridge module.
+    # - BigQueryJson: encodes the output as JSON with the expected time format supported by BigQuery.
+    # - SkinnyJson: encodes just the payload and collector inside a JSON object
+    # "customOutputFormat": {
+    #   "type": "FlattenedJson"
+    # }
   }
 }

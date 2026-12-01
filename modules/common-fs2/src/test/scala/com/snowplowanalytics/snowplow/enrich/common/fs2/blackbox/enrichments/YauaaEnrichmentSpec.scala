@@ -16,13 +16,13 @@ import io.circe.literal._
 
 import org.specs2.mutable.Specification
 
-import cats.effect.testing.specs2.CatsIO
+import cats.effect.testing.specs2.CatsEffect
 
 import cats.syntax.option._
 
 import com.snowplowanalytics.snowplow.enrich.common.fs2.blackbox.BlackBoxTesting
 
-class YauaaEnrichmentSpec extends Specification with CatsIO {
+class YauaaEnrichmentSpec extends Specification with CatsEffect {
   "enrichWith" should {
     "enrich with YauaaEnrichment" in {
       val input = BlackBoxTesting.buildCollectorPayload(
@@ -54,7 +54,9 @@ class YauaaEnrichmentSpec extends Specification with CatsIO {
             "schema":"iglu:nl.basjes/yauaa_context/jsonschema/1-0-4",
             "data": {
               "deviceBrand":"Unknown",
+              "deviceFirmwareVersion": "??",
               "deviceName":"Linux Desktop",
+              "deviceVersion": "??",
               "operatingSystemVersionMajor":"6",
               "layoutEngineNameVersion":"Blink 106.0",
               "operatingSystemNameVersion":"Linux 6.0.1",

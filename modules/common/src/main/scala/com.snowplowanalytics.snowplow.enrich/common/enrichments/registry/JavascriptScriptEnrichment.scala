@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2022 Snowplow Analytics Ltd. All rights reserved.
+ * Copyright (c) 2012-2023 Snowplow Analytics Ltd. All rights reserved.
  *
  * This program is licensed to you under the Apache License Version 2.0,
  * and you may not use this file except in compliance with the Apache License Version 2.0.
@@ -110,8 +110,8 @@ final case class JavascriptScriptEnrichment(schemaKey: SchemaKey, rawFunction: S
                   .map(_.toList)
                   .leftMap { s =>
                     val msg = s.toList
-                      .map {
-                        case (error, json) => s"error code:[${error.code}],json:[${json.noSpaces}]"
+                      .map { case (error, json) =>
+                        s"error code:[${error.code}],json:[${json.noSpaces}]"
                       }
                       .mkString(";")
                     s"Resulting contexts are not self-desribing. Error(s): [$msg]"

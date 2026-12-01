@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2022 Snowplow Analytics Ltd. All rights reserved.
+ * Copyright (c) 2020-2023 Snowplow Analytics Ltd. All rights reserved.
  *
  * This program is licensed to you under the Apache License Version 2.0,
  * and you may not use this file except in compliance with the Apache License Version 2.0.
@@ -16,7 +16,7 @@ import scala.concurrent.duration.FiniteDuration
 
 import cats.implicits._
 import cats.data.EitherT
-import cats.effect.Sync
+import cats.effect.kernel.Sync
 
 import _root_.io.circe.{Decoder, Encoder}
 import _root_.io.circe.config.syntax._
@@ -49,7 +49,9 @@ final case class ConfigFile(
   telemetry: Telemetry,
   featureFlags: FeatureFlags,
   experimental: Option[Experimental],
-  adaptersSchemas: AdaptersSchemas
+  adaptersSchemas: AdaptersSchemas,
+  blobStorage: BlobStorageClients,
+  maxJsonDepth: Int
 )
 
 object ConfigFile {
@@ -61,17 +63,24 @@ object ConfigFile {
 
   implicit val configFileDecoder: Decoder[ConfigFile] =
     deriveConfiguredDecoder[ConfigFile].emap {
-      case ConfigFile(_, _, _, Some(aup), _, _, _, _, _, _) if aup._1 <= 0L =>
+      case ConfigFile(_, _, _, Some(aup), _, _, _, _, _, _, _, _) if aup._1 <= 0L =>
         "assetsUpdatePeriod in config file cannot be less than 0".asLeft // TODO: use newtype
       // Remove pii output if streamName and region empty
-      case c @ ConfigFile(_, Outputs(good, Some(output: Output.Kinesis), bad), _, _, _, _, _, _, _, _) if output.streamName.isEmpty =>
-        c.copy(output = Outputs(good, None, bad)).asRight
+      case c @ ConfigFile(_, Outputs(good, Some(output: Output.Kinesis), bad, mapping), _, _, _, _, _, _, _, _, _, _)
+          if output.streamName.isEmpty =>
+        c.copy(output = Outputs(good, None, bad, mapping)).asRight
       // Remove pii output if topic empty
-      case c @ ConfigFile(_, Outputs(good, Some(Output.PubSub(t, _, _, _, _, _)), bad), _, _, _, _, _, _, _, _) if t.isEmpty =>
-        c.copy(output = Outputs(good, None, bad)).asRight
+      case c @ ConfigFile(_, Outputs(good, Some(Output.PubSub(t, _, _, _, _, _)), bad, mapping), _, _, _, _, _, _, _, _, _, _)
+          if t.isEmpty =>
+        c.copy(output = Outputs(good, None, bad, mapping)).asRight
       // Remove pii output if topic empty
-      case c @ ConfigFile(_, Outputs(good, Some(Output.Kafka(topicName, _, _, _, _)), bad), _, _, _, _, _, _, _, _) if topicName.isEmpty =>
-        c.copy(output = Outputs(good, None, bad)).asRight
+      case c @ ConfigFile(_, Outputs(good, Some(Output.Kafka(topicName, _, _, _, _, _)), bad, mapping), _, _, _, _, _, _, _, _, _, _)
+          if topicName.isEmpty =>
+        c.copy(output = Outputs(good, None, bad, mapping)).asRight
+      // Remove pii output if eventBusName is empty
+      case c @ ConfigFile(_, Outputs(good, Some(output: Output.Eventbridge), bad, mapping), _, _, _, _, _, _, _, _, _, _)
+          if output.eventBusName.isEmpty =>
+        c.copy(output = Outputs(good, None, bad, mapping)).asRight
       case other => other.asRight
     }
   implicit val configFileEncoder: Encoder[ConfigFile] =

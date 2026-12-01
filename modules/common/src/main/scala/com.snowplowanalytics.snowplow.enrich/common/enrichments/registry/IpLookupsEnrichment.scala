@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2022 Snowplow Analytics Ltd. All rights reserved.
+ * Copyright (c) 2012-2023 Snowplow Analytics Ltd. All rights reserved.
  *
  * This program is licensed to you under the Apache License Version 2.0,
  * and you may not use this file except in compliance with the Apache License Version 2.0.
@@ -14,9 +14,12 @@ package com.snowplowanalytics.snowplow.enrich.common.enrichments.registry
 
 import java.net.URI
 
-import cats.Functor
+import scala.concurrent.ExecutionContext
+
 import cats.data.{NonEmptyList, ValidatedNel}
 import cats.implicits._
+
+import cats.effect.kernel.Async
 
 import io.circe._
 
@@ -28,7 +31,7 @@ import com.snowplowanalytics.maxmind.iplookups._
 import com.snowplowanalytics.maxmind.iplookups.model._
 
 import com.snowplowanalytics.snowplow.enrich.common.enrichments.registry.EnrichmentConf.IpLookupsConf
-import com.snowplowanalytics.snowplow.enrich.common.utils.{BlockerF, CirceUtils}
+import com.snowplowanalytics.snowplow.enrich.common.utils.CirceUtils
 
 /** Companion object. Lets us create an IpLookupsEnrichment instance from a Json. */
 object IpLookupsEnrichment extends ParseableEnrichment {
@@ -94,31 +97,31 @@ object IpLookupsEnrichment extends ParseableEnrichment {
       } yield IpLookupsDatabase(name, uri, uriAndDb._2)).toValidated.some
     } else None
 
-  /**
-   * Creates a IpLookupsEnrichment from a IpLookupsConf
-   * @param conf Configuration for the ip lookups enrichment
-   * @return an ip lookups enrichment
-   */
-  def apply[F[_]: Functor: CreateIpLookups](conf: IpLookupsConf, blocker: BlockerF[F]): F[IpLookupsEnrichment[F]] =
+  def create[F[_]: Async](
+    blockingEC: ExecutionContext,
+    geoFilePath: Option[String],
+    ispFilePath: Option[String],
+    domainFilePath: Option[String],
+    connectionFilePath: Option[String]
+  ): F[IpLookupsEnrichment[F]] =
     CreateIpLookups[F]
       .createFromFilenames(
-        conf.geoFile.map(_._2),
-        conf.ispFile.map(_._2),
-        conf.domainFile.map(_._2),
-        conf.connectionTypeFile.map(_._2),
+        geoFilePath,
+        ispFilePath,
+        domainFilePath,
+        connectionFilePath,
         memCache = true,
         lruCacheSize = 20000
       )
-      .map(i => IpLookupsEnrichment(i, blocker))
-
+      .map(i => IpLookupsEnrichment(i, blockingEC))
 }
 
 /**
  * Contains enrichments based on IP address.
  * @param ipLookups IP lookups client
- * @param blocker Runs db lookups on a separate thread pool
+ * @param blockingEC Execution context for running db lookups on a separate thread pool
  */
-final case class IpLookupsEnrichment[F[_]](ipLookups: IpLookups[F], blocker: BlockerF[F]) extends Enrichment {
+final case class IpLookupsEnrichment[F[_]: Async](ipLookups: IpLookups[F], blockingEC: ExecutionContext) extends Enrichment {
 
   /**
    * Extract the geo-location using the client IP address.
@@ -126,9 +129,10 @@ final case class IpLookupsEnrichment[F[_]](ipLookups: IpLookups[F], blocker: Blo
    * @return an IpLookupResult
    */
   def extractIpInformation(ip: String): F[IpLookupResult] =
-    blocker.blockOn {
-      ipLookups.performLookups(Either.catchNonFatal(new HostName(ip).toAddress).fold(_ => ip, addr => addr.toString))
-    }
+    Async[F].evalOn(
+      ipLookups.performLookups(Either.catchNonFatal(new HostName(ip).toAddress).fold(_ => ip, addr => addr.toString)),
+      blockingEC
+    )
 }
 
 private[enrichments] final case class IpLookupsDatabase(

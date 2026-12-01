@@ -21,10 +21,11 @@ import _root_.io.circe.syntax._
 import org.typelevel.log4cats.Logger
 import org.typelevel.log4cats.slf4j.Slf4jLogger
 
-import cats.effect.{Async, Clock, ContextShift, Sync}
+import cats.effect.kernel.{Async, Sync}
 
 import cats.implicits._
 import cats.data.{EitherT, NonEmptyList}
+import com.snowplowanalytics.iglu.client.resolver.registries.{JavaNetRegistryLookup, RegistryLookup}
 import cats.Applicative
 
 import com.typesafe.config.{Config => TSConfig}
@@ -33,6 +34,7 @@ import com.snowplowanalytics.iglu.core.{SchemaKey, SchemaVer, SelfDescribingData
 import com.snowplowanalytics.iglu.core.circe.implicits._
 
 import com.snowplowanalytics.iglu.client.{IgluCirceClient, Resolver}
+import com.snowplowanalytics.iglu.client.resolver.registries.JavaNetRegistryLookup
 
 import com.snowplowanalytics.snowplow.enrich.common.enrichments.registry.EnrichmentConf
 import com.snowplowanalytics.snowplow.enrich.common.enrichments.EnrichmentRegistry
@@ -65,7 +67,7 @@ object ParsedConfigs {
   final val enrichedFieldsMap: Map[String, Field] = ConversionUtils.EnrichedFields.map(f => f.getName -> f).toMap
 
   /** Decode base64-encoded configs, passed via CLI. Read files, validate and parse */
-  def parse[F[_]: Async: Clock: ContextShift](config: CliConfig): Parsed[F, ParsedConfigs] =
+  def parse[F[_]: Async](config: CliConfig): Parsed[F, ParsedConfigs] =
     for {
       igluJson <- parseHoconToJson[F](config.resolver)
       enrichmentJsons <- config.enrichments match {
@@ -79,9 +81,6 @@ object ParsedConfigs {
                          }
       configFile <- ConfigFile.parse[F](config.config)
       configFile <- validateConfig[F](configFile)
-      _ <- EitherT.liftF(
-             Logger[F].info(s"Parsed config file: ${configFile}")
-           )
       goodPartitionKey = outputPartitionKey(configFile.output.good)
       piiPartitionKey = configFile.output.pii.map(outputPartitionKey).getOrElse { _: EnrichedEvent => "" }
       goodAttributes = outputAttributes(configFile.output.good)
@@ -89,10 +88,11 @@ object ParsedConfigs {
       resolverConfig <-
         EitherT.fromEither[F](Resolver.parseConfig(igluJson)).leftMap(x => show"Cannot decode Iglu resolver from provided json. $x")
       resolver <- Resolver.fromConfig[F](resolverConfig).leftMap(x => show"Cannot create Iglu resolver from provided json. $x")
-      client <- EitherT.liftF(IgluCirceClient.fromResolver[F](resolver, resolverConfig.cacheSize))
+      client <- EitherT.liftF(IgluCirceClient.fromResolver[F](resolver, resolverConfig.cacheSize, configFile.maxJsonDepth))
       _ <- EitherT.liftF(
              Logger[F].info(show"Parsed Iglu Client with following registries: ${resolver.repos.map(_.config.name).mkString(", ")}")
            )
+      implicit0(registryIOLookup: RegistryLookup[F]) = JavaNetRegistryLookup.ioLookupInstance[F]
       configs <- EitherT(EnrichmentRegistry.parse[F](enrichmentJsons, client, false).map(_.toEither)).leftMap { x =>
                    show"Cannot decode enrichments - ${x.mkString_(", ")}"
                  }
@@ -148,25 +148,23 @@ object ParsedConfigs {
   private[config] def outputAttributes(output: OutputConfig): EnrichedEvent => Map[String, String] =
     output match {
       case OutputConfig.PubSub(_, Some(attributes), _, _, _, _) => attributesFromFields(attributes)
-      case OutputConfig.Kafka(_, _, _, headers, _) => attributesFromFields(headers)
+      case OutputConfig.Kafka(_, _, _, headers, _, _) => attributesFromFields(headers)
       case _ => _ => Map.empty
     }
 
   private[config] def attributesFromFields(attributes: Set[String]): EnrichedEvent => Map[String, String] = {
-    val fields = ParsedConfigs.enrichedFieldsMap.filter {
-      case (s, _) =>
-        attributes.contains(s)
+    val fields = ParsedConfigs.enrichedFieldsMap.filter { case (s, _) =>
+      attributes.contains(s)
     }
     (ee: EnrichedEvent) =>
-      fields.flatMap {
-        case (k, f) =>
-          Option(f.get(ee)).map(v => k -> v.toString)
+      fields.flatMap { case (k, f) =>
+        Option(f.get(ee)).map(v => k -> v.toString)
       }
   }
 
   private[config] def outputPartitionKey(output: OutputConfig): EnrichedEvent => String =
     output match {
-      case OutputConfig.Kafka(_, _, partitionKey, _, _) => partitionKeyFromFields(partitionKey)
+      case OutputConfig.Kafka(_, _, partitionKey, _, _, _) => partitionKeyFromFields(partitionKey)
       case OutputConfig.Kinesis(_, _, Some(partitionKey), _, _, _, _, _) => partitionKeyFromFields(partitionKey)
       case _ => _ => UUID.randomUUID().toString
     }
