@@ -25,12 +25,6 @@ import cats.effect.kernel.Resource
 
 import fs2.kafka.CommittableConsumerRecord
 
-import com.snowplowanalytics.snowplow.enrich.aws.S3Client
-
-import com.snowplowanalytics.snowplow.enrich.gcp.GcsClient
-
-import com.snowplowanalytics.snowplow.enrich.azure.AzureStorageClient
-
 import com.snowplowanalytics.snowplow.enrich.common.fs2.Run
 import com.snowplowanalytics.snowplow.enrich.common.fs2.config.io.BlobStorageClients
 import com.snowplowanalytics.snowplow.enrich.common.fs2.io.Clients.Client
@@ -92,10 +86,29 @@ object Main extends IOApp {
         .toList
         .parTraverse_(_.offset.commit)
 
-  private def createBlobStorageClient(conf: BlobStorageClients): List[Resource[IO, Client[IO]]] = {
-    val gcs = if (conf.gcs) Some(Resource.eval(GcsClient.mk[IO])) else None
-    val aws = if (conf.s3) Some(S3Client.mk[IO]) else None
-    val azure = conf.azureStorage.map(s => AzureStorageClient.mk[IO](s))
-    List(gcs, aws, azure).flatten
+  /**
+   * This build is cloud agnostic and ships no cloud blob storage clients:
+   * enrichment assets are fetched over HTTP(S) only.
+   * Fail at startup rather than silently ignore a config that asks for one.
+   */
+  private[kafka] def createBlobStorageClient(conf: BlobStorageClients): List[Resource[IO, Client[IO]]] = {
+    val requested = List(
+      if (conf.gcs) Some("gcs") else None,
+      if (conf.s3) Some("s3") else None,
+      conf.azureStorage.map(_ => "azureStorage")
+    ).flatten
+
+    if (requested.isEmpty) Nil
+    else
+      List(
+        Resource.eval(
+          IO.raiseError[Client[IO]](
+            new IllegalArgumentException(
+              s"blobStorage clients are not available in this build: ${requested.mkString(", ")}. " +
+                "Remove them from the config and serve enrichment assets over HTTP(S)."
+            )
+          )
+        )
+      )
   }
 }

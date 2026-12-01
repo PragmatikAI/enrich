@@ -52,7 +52,6 @@ object Dependencies {
     val thrift = "0.24.0"
     val sprayJson = "1.3.6"
     val netty = "4.1.137.Final"
-    val grpcNettyShaded = "1.82.4"
     val protobuf = "4.29.6"
     val httpclient = "4.5.13"
     val httpclient5 = "5.6.5"
@@ -74,25 +73,16 @@ object Dependencies {
     val snowplowRawEvent = "0.1.0"
     val collectorPayload = "0.0.0"
     val schemaSniffer = "0.0.0"
-    val gcpSdk = "2.62.1"
-    val awsSdk = "2.47.5"
-    val kinesisClient = "3.5.1"
     val kafka = "3.9.2"
     val lz4Java = "1.11.2"
     val mskAuth = "2.3.7"
-    val nsqClient = "1.3.0"
     val jackson = "2.22.3"
     val config = "1.3.4"
 
     val decline = "2.4.1"
     val fs2 = "3.12.2"
-    val refined = "0.10.3"
     val catsEffect = "3.6.3"
-    val fs2PubSub = "0.22.1"
-    val fs2Aws = "4.1.0"
     val fs2Kafka = "3.5.1"
-    val fs2BlobStorage = "0.12.1"
-    val azureIdentity = "1.17.0"
     val http4s = "0.23.37"
     val log4cats = "2.7.0"
     val catsRetry = "3.1.3"
@@ -106,7 +96,6 @@ object Dependencies {
     val specs2Cats = "4.20.8"
     val specs2CE = "1.7.0"
     val scalacheck = "1.18.0"
-    val testcontainers = "0.44.1"
     val parserCombinators = "2.4.0"
     val sentry = "1.7.30"
 
@@ -114,20 +103,20 @@ object Dependencies {
   }
 
   object Libraries {
-    val commonsCodec = "commons-codec"                 % "commons-codec"     % V.commonsCodec
-    val commonsText = "org.apache.commons"             % "commons-text"      % V.commonsText
-    val commonsIO = "commons-io"                       % "commons-io"        % V.commonsIO
-    val commonsLang = "org.apache.commons"             % "commons-lang3"     % V.commonsLang
-    val httpclient = "org.apache.httpcomponents"       % "httpclient"        % V.httpclient
-    val httpclient5 = "org.apache.httpcomponents.client5" % "httpclient5"    % V.httpclient5
-    val jodaTime = "joda-time"                         % "joda-time"         % V.jodaTime
-    val useragent = "eu.bitwalker"                     % "UserAgentUtils"    % V.useragent
-    val jacksonDatabind = "com.fasterxml.jackson.core" % "jackson-databind"  % V.jackson
-    val snakeYaml = "org.yaml"                         % "snakeyaml"         % V.snakeYaml
-    val uaParser = "com.github.ua-parser"              % "uap-java"          % V.uaParser
-    val postgresDriver = "org.postgresql"              % "postgresql"        % V.postgresDriver
-    val mysqlConnector = "com.mysql"                   % "mysql-connector-j" % V.mysqlConnector
-    val hikariCP = ("com.zaxxer"                       % "HikariCP"          % V.hikariCP)
+    val commonsCodec = "commons-codec"                    % "commons-codec"     % V.commonsCodec
+    val commonsText = "org.apache.commons"                % "commons-text"      % V.commonsText
+    val commonsIO = "commons-io"                          % "commons-io"        % V.commonsIO
+    val commonsLang = "org.apache.commons"                % "commons-lang3"     % V.commonsLang
+    val httpclient = "org.apache.httpcomponents"          % "httpclient"        % V.httpclient
+    val httpclient5 = "org.apache.httpcomponents.client5" % "httpclient5"       % V.httpclient5
+    val jodaTime = "joda-time"                            % "joda-time"         % V.jodaTime
+    val useragent = "eu.bitwalker"                        % "UserAgentUtils"    % V.useragent
+    val jacksonDatabind = "com.fasterxml.jackson.core"    % "jackson-databind"  % V.jackson
+    val snakeYaml = "org.yaml"                            % "snakeyaml"         % V.snakeYaml
+    val uaParser = "com.github.ua-parser"                 % "uap-java"          % V.uaParser
+    val postgresDriver = "org.postgresql"                 % "postgresql"        % V.postgresDriver
+    val mysqlConnector = "com.mysql"                      % "mysql-connector-j" % V.mysqlConnector
+    val hikariCP = ("com.zaxxer"                          % "HikariCP"          % V.hikariCP)
       .exclude("org.slf4j", "slf4j-api")
     val jaywayJsonpath = "com.jayway.jsonpath"    % "json-path"      % V.jaywayJsonpath
     val jsonsmart = "net.minidev"                 % "json-smart"     % V.jsonsmart
@@ -164,7 +153,6 @@ object Dependencies {
     val slf4j = "org.slf4j"                         % "slf4j-simple"                  % V.slf4j
     val sentry = "io.sentry"                        % "sentry"                        % V.sentry
     val protobuf = "com.google.protobuf"            % "protobuf-java"                 % V.protobuf
-    val grpcNettyShaded = "io.grpc"                 % "grpc-netty-shaded"             % V.grpcNettyShaded
 
     val snowplowanAnalyticsSdk = "com.snowplowanalytics" %% "snowplow-scala-analytics-sdk" % V.snowplowAnalyticsSdk
 
@@ -177,51 +165,29 @@ object Dependencies {
     val specsDiff = "com.softwaremill.diffx"         %% "diffx-specs2"                  % V.specsDiff         % Test
     val eventGen = "com.snowplowanalytics"           %% "snowplow-event-generator-core" % V.eventGen          % Test
     val parserCombinators = "org.scala-lang.modules" %% "scala-parser-combinators"      % V.parserCombinators % Test
-    val testContainersIt = "com.dimafeng"            %% "testcontainers-scala-core"     % V.testcontainers    % IntegrationTest
 
-    val gcs = "com.google.cloud"            % "google-cloud-storage"  % V.gcpSdk
-    val kafkaClients = ("org.apache.kafka"  % "kafka-clients"         % V.kafka)
+    val kafkaClients = ("org.apache.kafka" % "kafka-clients" % V.kafka)
       .exclude("org.lz4", "lz4-java")
-    val lz4Java = "at.yawk.lz4"             % "lz4-java"              % V.lz4Java
-    val mskAuth = "software.amazon.msk"     % "aws-msk-iam-auth"      % V.mskAuth    % Runtime
-    val config = "com.typesafe"             % "config"                % V.config
-    val nsqClient = "com.snowplowanalytics" % "nsq-java-client"       % V.nsqClient
-    val catsEffect = "org.typelevel"       %% "cats-effect"           % V.catsEffect
-    val scalacheck = "org.scalacheck"      %% "scalacheck"            % V.scalacheck % Test
+    val lz4Java = "at.yawk.lz4"         % "lz4-java"         % V.lz4Java
+    val mskAuth = "software.amazon.msk" % "aws-msk-iam-auth" % V.mskAuth    % Runtime
+    val config = "com.typesafe"         % "config"           % V.config
+    val catsEffect = "org.typelevel"   %% "cats-effect"      % V.catsEffect
+    val scalacheck = "org.scalacheck"  %% "scalacheck"       % V.scalacheck % Test
 
     // FS2
-    val decline = "com.monovore"    %% "decline"                % V.decline
-    val fs2PubSub = "com.permutive" %% "fs2-google-pubsub-grpc" % V.fs2PubSub
-    val fs2Aws = ("io.laserdisc"    %% "fs2-aws-kinesis"        % V.fs2Aws)
-      .exclude("com.amazonaws", "amazon-kinesis-producer")
-      .exclude("software.amazon.kinesis", "amazon-kinesis-client")
-    val refined = "eu.timepit"                     %% "refined"               % V.refined
-    val fs2 = "co.fs2"                             %% "fs2-core"              % V.fs2
-    val fs2Io = "co.fs2"                           %% "fs2-io"                % V.fs2
-    val fs2Kafka = ("com.github.fd4s"              %% "fs2-kafka"             % V.fs2Kafka)
+    val decline = "com.monovore"      %% "decline"   % V.decline
+    val fs2 = "co.fs2"                %% "fs2-core"  % V.fs2
+    val fs2Io = "co.fs2"              %% "fs2-io"    % V.fs2
+    val fs2Kafka = ("com.github.fd4s" %% "fs2-kafka" % V.fs2Kafka)
       .exclude("org.lz4", "lz4-java")
-    val kinesisSdk = "software.amazon.awssdk"      % "kinesis"                % V.awsSdk
-    val dynamoDbSdk = "software.amazon.awssdk"     % "dynamodb"               % V.awsSdk
-    val s3Sdk = "software.amazon.awssdk"           % "s3"                     % V.awsSdk
-    val cloudwatchSdk = "software.amazon.awssdk"   % "cloudwatch"             % V.awsSdk
-    val kinesisClient = ("software.amazon.kinesis" % "amazon-kinesis-client"  % V.kinesisClient)
-      .exclude("software.amazon.glue", "schema-registry-common")
-      .exclude("software.amazon.glue", "schema-registry-serde")
-    val stsSdk = "software.amazon.awssdk"                % "sts"                                    % V.awsSdk % Runtime
-    val eventbridgeSdk = "software.amazon.awssdk"        % "eventbridge"                            % V.awsSdk
-    val azureIdentity = "com.azure"                       % "azure-identity"                        % V.azureIdentity
-    val jacksonDfXml = "com.fasterxml.jackson.dataformat" % "jackson-dataformat-xml"                % V.jackson
-    val http4sClient = "org.http4s"                      %% "http4s-ember-client"                   % V.http4s
-    val http4sCirce = "org.http4s"                       %% "http4s-circe"                          % V.http4s
-    val log4cats = "org.typelevel"                       %% "log4cats-slf4j"                        % V.log4cats
-    val catsRetry = "com.github.cb372"                   %% "cats-retry"                            % V.catsRetry
-    val fs2BlobS3 = "com.github.fs2-blobstore"           %% "s3"                                    % V.fs2BlobStorage
-    val fs2BlobGcs = "com.github.fs2-blobstore"          %% "gcs"                                   % V.fs2BlobStorage
-    val fs2BlobAzure = "com.github.fs2-blobstore"        %% "azure"                                 % V.fs2BlobStorage
-    val http4sDsl = "org.http4s"                         %% "http4s-dsl"                            % V.http4s  % Test
-    val http4sServer = "org.http4s"                      %% "http4s-ember-server"                   % V.http4s  % Test
-    val trackerCore = "com.snowplowanalytics"            %% "snowplow-scala-tracker-core"           % V.snowplowTracker
-    val emitterHttps = "com.snowplowanalytics"           %% "snowplow-scala-tracker-emitter-http4s" % V.snowplowTracker
+    val http4sClient = "org.http4s"            %% "http4s-ember-client"                   % V.http4s
+    val http4sCirce = "org.http4s"             %% "http4s-circe"                          % V.http4s
+    val log4cats = "org.typelevel"             %% "log4cats-slf4j"                        % V.log4cats
+    val catsRetry = "com.github.cb372"         %% "cats-retry"                            % V.catsRetry
+    val http4sDsl = "org.http4s"               %% "http4s-dsl"                            % V.http4s % Test
+    val http4sServer = "org.http4s"            %% "http4s-ember-server"                   % V.http4s % Test
+    val trackerCore = "com.snowplowanalytics"  %% "snowplow-scala-tracker-core"           % V.snowplowTracker
+    val emitterHttps = "com.snowplowanalytics" %% "snowplow-scala-tracker-emitter-http4s" % V.snowplowTracker
 
     // compiler plugins
     val betterMonadicFor = "com.olegpy" %% "better-monadic-for" % V.betterMonadicFor
@@ -308,78 +274,14 @@ object Dependencies {
       circeParser  % Test
     )
 
-    val awsUtilsDependencies = Seq(
-      fs2BlobS3,
-      s3Sdk
-    )
-
-    val gcpUtilsDependencies = Seq(
-      fs2BlobGcs,
-      gcs,
-      grpcNettyShaded
-    )
-
-    val azureUtilsDependencies = Seq(
-      fs2BlobAzure,
-      azureIdentity,
-      jacksonDfXml
-    )
-
-    val pubsubDependencies = Seq(
-      fs2BlobGcs,
-      gcs,
-      fs2PubSub,
-      specs2,
-      specs2CE,
-      grpcNettyShaded
-    )
-
-    val kinesisDependencies = Seq(
-      fs2BlobS3,
-      fs2Aws,
-      refined,
-      kinesisSdk,
-      dynamoDbSdk,
-      s3Sdk,
-      cloudwatchSdk,
-      kinesisClient,
-      stsSdk,
-      specs2,
-      specs2CE
-    )
-
     val kafkaDependencies = Seq(
       fs2Kafka,
-      lz4Java,      // use lz4-java 1.8.1 from at.yawk.lz4 fork to address CVE-2025-12183 (excludes vulnerable 1.8.0 from kafka-clients)
+      lz4Java, // use lz4-java 1.8.1 from at.yawk.lz4 fork to address CVE-2025-12183 (excludes vulnerable 1.8.0 from kafka-clients)
       kafkaClients, // override kafka-clients 2.8.1 from fs2Kafka to address https://security.snyk.io/vuln/SNYK-JAVA-ORGAPACHEKAFKA-3027430
       snowplowanAnalyticsSdk,
       mskAuth,
       specs2,
       specs2CE
-    )
-
-    val nsqDependencies = Seq(
-      nsqClient,
-      fs2BlobS3,
-      fs2BlobGcs,
-      grpcNettyShaded,
-      specs2,
-      specs2CE
-    )
-
-    val eventbridgeDependencies = Seq(
-      fs2BlobS3,
-      fs2Aws,
-      refined,
-      kinesisSdk,
-      dynamoDbSdk,
-      s3Sdk,
-      cloudwatchSdk,
-      kinesisClient,
-      stsSdk,
-      specs2,
-      specs2CE,
-      eventbridgeSdk
     )
 
     // exclusions

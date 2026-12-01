@@ -219,8 +219,8 @@
   # All the fields are optional
   "telemetry": {
 
-    # Set to true to disable telemetry
-    "disable": false
+    # Telemetry is off by default. Set to false to enable it
+    "disable": true
 
     # Interval for the heartbeat event
     "interval": 15 minutes
@@ -282,28 +282,6 @@
     "tryBase64Decoding": false
   }
 
-  # Optional. Configuration for blob storage clients used to download
-  # enrichment resources
-  "blobStorage": {
-    # Optional. Whether S3 client should be enabled.
-    "s3": true
-    # Optional. Whether GCS client should be enabled.
-    "gcs": true
-    # Optional. Azure blob storage client configuration.
-    # ABS client won't be enabled if it isn't given.
-    "azureStorage": {
-      "accounts": [
-        # Example public account with no auth
-        { "name": "storageAccount1"},
-
-        # Example private account using default auth chain -> https://learn.microsoft.com/en-us/java/api/com.azure.identity.defaultazurecredential?view=azure-java-stable
-        { "name": "storageAccount2", "auth": { "type": "default"} },
-
-        # Example private account using SAS token auth
-        { "name": "storageAccount3",  "auth": { "type": "sas", "value": "tokenValue"}}
-      ]
-    }
-  }
   # Maximum depth of JSON objects when parsing self-describing JSONs
   "maxJsonDepth": 40
   # Optional. Configuration for experimental/preview features

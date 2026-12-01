@@ -52,62 +52,12 @@ object BuildSettings {
     description := "Common functionality for streaming enrich applications built on top of functional streams"
   )
 
-  lazy val awsUtilsProjectSettings = projectSettings ++ Seq(
-    name := "opensnowcat-enrich-aws-utils",
-    moduleName := "opensnowcat-enrich-aws-utils",
-    description := "AWS specific utils"
-  )
-
-  lazy val gcpUtilsProjectSettings = projectSettings ++ Seq(
-    name := "opensnowcat-enrich-gcp-utils",
-    moduleName := "opensnowcat-enrich-gcp-utils",
-    description := "GCP specific utils"
-  )
-
-  lazy val azureUtilsProjectSettings = projectSettings ++ Seq(
-    name := "opensnowcat-enrich-azure-utils",
-    moduleName := "opensnowcat-enrich-azure-utils",
-    description := "Azure specific utils"
-  )
-
-  lazy val pubsubProjectSettings = projectSettings ++ Seq(
-    name := "opensnowcat-enrich-pubsub",
-    moduleName := "opensnowcat-enrich-pubsub",
-    description := "High-performance streaming enrich app working with Pub/Sub, built on top of functional streams",
-    buildInfoKeys := Seq[BuildInfoKey](organization, name, version, description),
-    buildInfoPackage := "com.snowplowanalytics.snowplow.enrich.pubsub.generated"
-  )
-
-  lazy val kinesisProjectSettings = projectSettings ++ Seq(
-    name := "pragmatik-enrich-kinesis",
-    moduleName := "pragmatik-enrich-kinesis",
-    description := "High-performance streaming enrich app working with Kinesis, built on top of functional streams",
-    buildInfoKeys := Seq[BuildInfoKey](organization, name, version, description),
-    buildInfoPackage := "com.snowplowanalytics.snowplow.enrich.kinesis.generated"
-  )
-
   lazy val kafkaProjectSettings = projectSettings ++ Seq(
     name := "pragmatik-enrich-kafka",
     moduleName := "pragmatik-enrich-kafka",
     description := "High-performance streaming enrich app working with Kafka, built on top of functional streams",
     buildInfoKeys := Seq[BuildInfoKey](organization, name, version, description),
     buildInfoPackage := "com.snowplowanalytics.snowplow.enrich.kafka.generated"
-  )
-
-  lazy val nsqProjectSettings = projectSettings ++ Seq(
-    name := "opensnowcat-enrich-nsq",
-    moduleName := "opensnowcat-enrich-nsq",
-    description := "High-performance streaming enrich app working with Nsq, built on top of functional streams",
-    buildInfoKeys := Seq[BuildInfoKey](organization, name, version, description),
-    buildInfoPackage := "com.snowplowanalytics.snowplow.enrich.nsq.generated"
-  )
-
-  lazy val eventbridgeProjectSettings = projectSettings ++ Seq(
-    name := "opensnowcat-enrich-eventbridge",
-    moduleName := "opensnowcat-enrich-eventbridge",
-    description := "High-performance streaming enrich app working with EventBridge, built on top of functional streams",
-    buildInfoKeys := Seq[BuildInfoKey](organization, name, version, description),
-    buildInfoPackage := "com.snowplowanalytics.snowplow.enrich.eventbridge.generated"
   )
 
   /** Make package (build) metadata available within source code. */
@@ -243,51 +193,6 @@ object BuildSettings {
       scoverageSettings ++ noParallelTestExecution ++ addExampleConfToTestCp
   }
 
-  lazy val awsUtilsBuildSettings = {
-    // Project
-    awsUtilsProjectSettings ++ buildSettings ++
-      // Tests
-      scoverageSettings ++ noParallelTestExecution ++ addExampleConfToTestCp
-  }
-
-  lazy val gcpUtilsBuildSettings = {
-    // Project
-    gcpUtilsProjectSettings ++ buildSettings ++
-      // Tests
-      scoverageSettings ++ noParallelTestExecution ++ addExampleConfToTestCp
-  }
-
-  lazy val azureUtilsBuildSettings = {
-    // Project
-    azureUtilsProjectSettings ++ buildSettings ++
-      // Tests
-      scoverageSettings ++ noParallelTestExecution ++ addExampleConfToTestCp
-  }
-
-  lazy val pubsubBuildSettings = {
-    // Project
-    pubsubProjectSettings ++ buildSettings ++
-      // Build and publish
-      assemblySettings ++ dockerSettingsFocal ++
-      Seq(Docker / packageName := "opensnowcat-enrich-pubsub") ++
-      // Tests
-      scoverageSettings ++ noParallelTestExecution ++ addExampleConfToTestCp
-  }
-
-  lazy val pubsubDistrolessBuildSettings = pubsubBuildSettings.diff(dockerSettingsFocal) ++ dockerSettingsDistroless
-
-  lazy val kinesisBuildSettings = {
-    // Project
-    kinesisProjectSettings ++ buildSettings ++
-      // Build and publish
-      assemblySettings ++ dockerSettingsFocal ++
-      Seq(Docker / packageName := "pragmatik-enrich-kinesis") ++
-      // Tests
-      scoverageSettings ++ noParallelTestExecution ++ Seq(Test / fork := true) ++ addExampleConfToTestCp
-  }
-
-  lazy val kinesisDistrolessBuildSettings = kinesisBuildSettings.diff(dockerSettingsFocal) ++ dockerSettingsDistroless
-
   lazy val kafkaBuildSettings = {
     // Project
     kafkaProjectSettings ++ buildSettings ++
@@ -299,30 +204,6 @@ object BuildSettings {
   }
 
   lazy val kafkaDistrolessBuildSettings = kafkaBuildSettings.diff(dockerSettingsFocal) ++ dockerSettingsDistroless
-
-  lazy val nsqBuildSettings = {
-    // Project
-    nsqProjectSettings ++ buildSettings ++
-      // Build and publish
-      assemblySettings ++ dockerSettingsFocal ++
-      Seq(Docker / packageName := "opensnowcat-enrich-nsq") ++
-      // Tests
-      scoverageSettings ++ noParallelTestExecution ++ addExampleConfToTestCp
-  }
-
-  lazy val nsqDistrolessBuildSettings = nsqBuildSettings.diff(dockerSettingsFocal) ++ dockerSettingsDistroless
-
-  lazy val eventbridgeBuildSettings = {
-    // Project
-    eventbridgeProjectSettings ++ buildSettings ++
-      // Build and publish
-      assemblySettings ++ dockerSettingsFocal ++
-      Seq(Docker / packageName := "opensnowcat-enrich-eventbridge") ++
-      // Tests
-      scoverageSettings ++ noParallelTestExecution ++ Seq(Test / fork := true) ++ addExampleConfToTestCp
-  }
-
-  lazy val eventbridgeDistrolessBuildSettings = eventbridgeBuildSettings.diff(dockerSettingsFocal) ++ dockerSettingsDistroless
 
   /** Fork a JVM per test in order to not reuse enrichment registries. */
   def oneJVMPerTest(tests: Seq[TestDefinition]): Seq[Tests.Group] =

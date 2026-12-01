@@ -28,7 +28,6 @@ import org.http4s.Uri
 import cats.effect.testing.specs2.CatsEffect
 
 import com.snowplowanalytics.snowplow.enrich.common.fs2.config.io
-import com.snowplowanalytics.snowplow.enrich.common.fs2.config.io.BlobStorageClients.AzureStorage
 import com.snowplowanalytics.snowplow.enrich.common.fs2.config.{ConfigFile, Sentry}
 
 import com.snowplowanalytics.snowplow.enrich.common.SpecHelpers.adaptersSchemas
@@ -96,7 +95,7 @@ class ConfigSpec extends Specification with CatsEffect {
           )
         ),
         io.Telemetry(
-          false,
+          true,
           15.minutes,
           "POST",
           "sp.snowcatcloud.com",
@@ -127,19 +126,7 @@ class ConfigSpec extends Specification with CatsEffect {
           )
         ),
         adaptersSchemas,
-        io.BlobStorageClients(
-          gcs = true,
-          s3 = true,
-          azureStorage = Some(
-            io.BlobStorageClients.AzureStorage(
-              List(
-                AzureStorage.Account(name = "storageAccount1", auth = None),
-                AzureStorage.Account(name = "storageAccount2", auth = Some(AzureStorage.Account.Auth.DefaultCredentialsChain)),
-                AzureStorage.Account(name = "storageAccount3", auth = Some(AzureStorage.Account.Auth.SasToken("tokenValue")))
-              )
-            )
-          )
-        ),
+        io.BlobStorageClients(gcs = false, s3 = false, azureStorage = None),
         maxJsonDepth = 40
       )
       ConfigFile.parse[IO](configPath.asRight).value.map(result => result must beRight(expected))
@@ -193,7 +180,7 @@ class ConfigSpec extends Specification with CatsEffect {
           )
         ),
         io.Telemetry(
-          false,
+          true,
           15.minutes,
           "POST",
           "sp.snowcatcloud.com",
